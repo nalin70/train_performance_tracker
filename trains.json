@@ -1,0 +1,36 @@
+{
+  "corridor": "Example corridor (replace with the trains you ride)",
+  "on_time_minutes": 15,
+  "min_runs_for_percentiles": 20,
+  "trains": [
+    {
+      "train_no": "90001",
+      "name": "Example Morning Express",
+      "stations": [
+        {"code": "AAA", "name": "Alpha Junction", "sched": "06:00"},
+        {"code": "BBB", "name": "Bravo", "sched": "08:45"},
+        {"code": "CCC", "name": "Charlie Cantt", "sched": "11:10"},
+        {"code": "DDD", "name": "Delta Terminus", "sched": "13:30"}
+      ]
+    },
+    {
+      "train_no": "90002",
+      "name": "Example Overnight Mail",
+      "stations": [
+        {"code": "AAA", "name": "Alpha Junction", "sched": "21:15"},
+        {"code": "BBB", "name": "Bravo", "sched": "00:20", "day": 1},
+        {"code": "DDD", "name": "Delta Terminus", "sched": "05:45", "day": 1}
+      ]
+    },
+    {
+      "train_no": "90003",
+      "name": "Example Intercity",
+      "runs_on": ["mon", "wed", "fri", "sat"],
+      "stations": [
+        {"code": "AAA", "name": "Alpha Junction", "sched": "14:00"},
+        {"code": "CCC", "name": "Charlie Cantt", "sched": "17:35"},
+        {"code": "DDD", "name": "Delta Terminus", "sched": "19:50"}
+      ]
+    }
+  ]
+}
