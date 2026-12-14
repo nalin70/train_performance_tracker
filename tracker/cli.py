@@ -30,9 +30,11 @@ def cmd_collect(args):
     config, conn = _open(args)
     if args.source == "demo":
         source = DemoSource()
+        print("WARNING: collecting DEMO (made-up) data, not real train performance.", file=sys.stderr)
     else:
-        print("No live source is configured yet; see tracker/sources/base.py. "
-              "Use --source demo, or the import-csv command for logged trips.", file=sys.stderr)
+        print("No live data source is configured yet, so nothing was collected. "
+              "See tracker/sources/base.py to add one. For hand-logged trips use the "
+              "import-csv command; for fake test data pass --source demo.", file=sys.stderr)
         return 2
     run_dates = [date.fromisoformat(d) for d in args.date] if args.date else None
     s = collector.collect(conn, config, source, run_dates=run_dates, train_nos=args.train or None,
@@ -102,7 +104,8 @@ def main(argv=None) -> int:
     sub.add_parser("init", help="create the database and load trains from config").set_defaults(func=cmd_init)
 
     c = sub.add_parser("collect", help="collect finished runs from a source")
-    c.add_argument("--source", default="demo", choices=["demo", "live"])
+    c.add_argument("--source", default="live", choices=["live", "demo"],
+                   help="where to get data (default: live). 'demo' writes made-up data")
     c.add_argument("--date", action="append", help="run date YYYY-MM-DD (repeatable); default: due runs")
     c.add_argument("--train", action="append", help="train number (repeatable); default: all")
     c.add_argument("--lookback", type=int, default=3, help="days back to look for missing runs")
@@ -128,4 +131,8 @@ def main(argv=None) -> int:
 
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except collector.MixedDataError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2

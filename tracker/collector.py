@@ -31,6 +31,23 @@ class CollectSummary:
     failed: int = 0
 
 
+class MixedDataError(Exception):
+    """Raised when demo data and real data would end up in the same database."""
+
+
+def check_no_mixing(conn: sqlite3.Connection, source: Source) -> None:
+    """Demo and real observations must never share a database: stats would blend them."""
+    sources = {r[0] for r in conn.execute("SELECT DISTINCT source FROM observations")}
+    if source.name == "demo" and sources - {"demo"}:
+        raise MixedDataError(
+            "This database already has real data; refusing to add demo data to it. "
+            "Use a separate --db for demo data.")
+    if source.name != "demo" and "demo" in sources:
+        raise MixedDataError(
+            "This database contains demo data; refusing to add real data to it. "
+            "Delete the database (or use a different --db) before collecting real data.")
+
+
 def delay_minutes(reading: StationReading) -> int | None:
     if reading.scheduled_arr is None or reading.actual_arr is None:
         return None
@@ -93,9 +110,10 @@ def collect(conn: sqlite3.Connection, config: Config, source: Source, *,
             run_dates: list[date] | None = None, train_nos: list[str] | None = None,
             now: datetime | None = None, lookback_days: int = 3, force: bool = False,
             raw_dir: Path | None = None) -> CollectSummary:
+    check_no_mixing(conn, source)
     now = now or datetime.now()
     summary = CollectSummary()
-    trains = [config.train(n) for n in train_nos] if train_nos else list(config.trains)
+    trains =[config.train(n) for n in train_nos] if train_nos else list(config.trains)
     first_request = True
 
     for train in trains:

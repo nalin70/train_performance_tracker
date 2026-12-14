@@ -95,6 +95,37 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(due, [date(2026, 1, 9), date(2026, 1, 10)])
 
 
+class DemoSafetyTests(unittest.TestCase):
+    def test_demo_and_real_data_never_mix(self):
+        from tracker.sources import DemoSource
+        d = date(2026, 1, 10)
+        now = datetime(2026, 1, 13)
+
+        conn = fresh_db()
+        collector.collect(conn, CONFIG, DemoSource(failure_rate=0), run_dates=[d], now=now)
+        with self.assertRaises(collector.MixedDataError):
+            collector.collect(conn, CONFIG, FixedSource({d: 5}), run_dates=[d], now=now, force=True)
+
+        conn = fresh_db()
+        collector.collect(conn, CONFIG, FixedSource({d: 5}), run_dates=[d], now=now)
+        with self.assertRaises(collector.MixedDataError):
+            collector.collect(conn, CONFIG, DemoSource(failure_rate=0), run_dates=[d], now=now, force=True)
+        self.assertEqual({r[0] for r in conn.execute("SELECT source FROM observations")}, {"fixed"})
+
+    def test_collect_without_source_writes_nothing(self):
+        import contextlib, io
+        from tracker.cli import main
+        # The CLI keeps its connection open until exit; on Windows that locks the file.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            dbp = str(Path(tmp) / "t.db")
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--db", dbp, "collect", "--raw-dir", str(Path(tmp) / "raw")])
+            self.assertEqual(code, 2)
+            conn = db.connect(dbp)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0], 0)
+            conn.close()
+
+
 class StatsTests(unittest.TestCase):
     def test_gaps_are_not_on_time(self):
         conn = fresh_db()

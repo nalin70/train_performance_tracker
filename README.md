@@ -19,15 +19,16 @@ python -m tracker build             # compute stats and write site/
 # open site/index.html
 ```
 
-Demo data is clearly marked with a banner on every page. Delete `data/` before you start
-collecting real data.
+Demo data is clearly marked with a banner on every page. Demo and real data never share a
+database: the tracker refuses to add one to a database holding the other. Delete `data/`
+before you start collecting real data.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `python -m tracker init` | Create the DB and load trains/stations from `trains.json` |
-| `python -m tracker collect [--date YYYY-MM-DD] [--train NO] [--force]` | Collect finished runs (default: runs from the last 3 days that should have arrived, skipping ones already complete) |
+| `python -m tracker collect [--date YYYY-MM-DD] [--train NO] [--force]` | Collect finished runs from the live source (default: runs from the last 3 days that should have arrived, skipping ones already complete). Exits with an error until a live source exists. `--source demo` collects made-up data instead |
 | `python -m tracker import-csv trips.csv` | Import hand-logged trips (see `tracker/sources/manual.py` for the format) |
 | `python -m tracker check` | Daily "did it run?" check: exits 1 if a train has no successful collection in 26h or had failures |
 | `python -m tracker build [--out site]` | Compute stats and write the static site, plus `stats.json` |
@@ -42,7 +43,7 @@ that don't run every day.
 
 ## Data source (still to decide)
 
-`collect --source live` is intentionally not wired up yet: plan.md section 6 says to settle the
+`collect` (which uses the live source by default) is intentionally not wired up yet: plan.md section 6 says to settle the
 source first. To add one, subclass `tracker.sources.Source`, implement
 `fetch(train, run_date) -> FetchResult`, set a generous `request_delay` if it calls a website,
 and return the raw response in `FetchResult.raw` so it is cached under `data/raw/`.
@@ -58,7 +59,8 @@ and return the raw response in `FetchResult.raw` so it is cached under `data/raw
 
 ## Scheduling
 
-Run once a day, a few hours after the latest train arrives. For example, with cron:
+Once a live source exists, run once a day, a few hours after the latest train arrives.
+For example, with cron:
 
 ```
 30 9 * * *  cd /path/to/repo && python -m tracker collect && python -m tracker check && python -m tracker build
