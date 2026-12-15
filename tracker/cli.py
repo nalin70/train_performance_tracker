@@ -87,6 +87,24 @@ def cmd_check(args):
     return 0
 
 
+def cmd_probe(args):
+    from .probe import run_probe
+    from .railradar_api import RailRadarError
+    try:
+        return run_probe(args.train_no, date.fromisoformat(args.date) if args.date else None,
+                         Path(args.out), args.schedule)
+    except RailRadarError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_serve(args):
+    from .server import serve
+    config, conn = _open(args)
+    site.build_site(stats.compute_all(conn, config), args.out)
+    serve(args.out, args.host, args.port)
+
+
 def cmd_build(args):
     config, conn = _open(args)
     data = stats.compute_all(conn, config)
@@ -124,6 +142,19 @@ def main(argv=None) -> int:
     k = sub.add_parser("check", help='daily "did it run?" check; exits 1 on problems')
     k.add_argument("--max-age-hours", type=int, default=26)
     k.set_defaults(func=cmd_check)
+
+    pr = sub.add_parser("probe", help="fetch one RailRadar response, save it raw and describe it (no DB)")
+    pr.add_argument("train_no")
+    pr.add_argument("--date", help="journey start date YYYY-MM-DD (default: yesterday, IST)")
+    pr.add_argument("--schedule", action="store_true", help="also fetch the timetable (one more request)")
+    pr.add_argument("--out", default="data/probe")
+    pr.set_defaults(func=cmd_probe)
+
+    sv = sub.add_parser("serve", help="build the site and serve it locally, with live train search")
+    sv.add_argument("--host", default="127.0.0.1", help="keep 127.0.0.1 so only this machine can use your API key")
+    sv.add_argument("--port", type=int, default=8000)
+    sv.add_argument("--out", default="site")
+    sv.set_defaults(func=cmd_serve)
 
     b = sub.add_parser("build", help="compute stats and write the static site")
     b.add_argument("--out", default="site")

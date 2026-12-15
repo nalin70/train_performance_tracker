@@ -126,6 +126,7 @@ def render_overview(stats: dict) -> str:
 <h1>{escape(stats['corridor'] or 'Train punctuality')}</h1>
 <p class="muted">How reliably these trains reach their destination, from recorded running data.
 "On time" means within {stats['on_time_minutes']} minutes of schedule. Updated {escape(stats['generated_on'])}.</p>
+<p class="small"><a href="/search">Live train search</a> <span class="muted">(only when running <code>python -m tracker serve</code>)</span></p>
 {demo_banner(all_sources)}
 <table>
 <thead><tr><th class="num">#</th><th>Train</th><th class="num">On time</th><th>Distribution at destination</th>

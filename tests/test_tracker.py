@@ -1,5 +1,6 @@
 import sqlite3
 import tempfile
+import urllib.error
 import unittest
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -177,6 +178,50 @@ class ManualAndSiteTests(unittest.TestCase):
             self.assertIn("9 out of 10 days", html)
             self.assertIn("Data from 6 runs since 2026-01-01", html)
             self.assertTrue((out / "index.html").exists())
+
+
+
+class LiveSearchServerTests(unittest.TestCase):
+    def test_live_endpoint_proxies_and_caches(self):
+        import json, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        from tracker.railradar_api import Response
+        from tracker.server import LiveCache, make_handler
+
+        calls = []
+
+        class FakeClient:
+            def live(self, train, run_date):
+                calls.append((train, run_date))
+                if train == "404":
+                    return Response(404, {}, '{"success":false,"error":{"code":"TRAIN_NOT_FOUND","message":"nope"}}')
+                return Response(200, {"X-RateLimit-Remaining-Month": "42"},
+                                '{"success":true,"data":{"trainNumber":"%s","route":[]}}' % train)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Path(tmp), FakeClient, LiveCache()))
+            httpd.RequestHandlerClass.log_message = lambda *a: None
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            get = lambda path: json.load(urllib.request.urlopen(base + path))
+            try:
+                first = get("/api/live?train=12919&date=2026-12-13")
+                second = get("/api/live?train=12919&date=2026-12-13")
+                self.assertTrue(first["ok"]) ; self.assertFalse(first["cached"])
+                self.assertTrue(second["cached"])
+                self.assertEqual(first["body"]["data"]["trainNumber"], "12919")
+                self.assertEqual(first["quota"], {"X-RateLimit-Remaining-Month": "42"})
+                self.assertEqual(len(calls), 1)                      # repeat came from cache
+                miss = get("/api/live?train=404")
+                self.assertEqual((miss["ok"], miss["error_code"]), (False, "TRAIN_NOT_FOUND"))
+                with self.assertRaises(urllib.error.HTTPError):     # bad input never reaches the API
+                    urllib.request.urlopen(base + "/api/live?train=12;rm")
+                self.assertEqual(len(calls), 2)
+                html = urllib.request.urlopen(base + "/search").read().decode()
+                self.assertIn("Live train search", html)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
