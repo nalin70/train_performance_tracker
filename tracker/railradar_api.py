@@ -86,6 +86,17 @@ class RailRadarClient:
     def schedule(self, train_no: str) -> Response:
         return self.get(f"/v1/trains/{urllib.parse.quote(train_no)}")
 
+    def between(self, from_code: str, to_code: str) -> Response:
+        return self.get(f"/v1/trains/between/{urllib.parse.quote(from_code)}/{urllib.parse.quote(to_code)}")
+
+    def stations(self) -> Response:
+        """Every Indian railway station as {code: name}, active stations first (one request)."""
+        return self.get("/v1/lookup/stations")
+
+    def delay(self, train_no: str) -> Response:
+        """RailRadar's historical AVERAGE delay profile (window not documented)."""
+        return self.get(f"/v1/trains/{urllib.parse.quote(train_no)}/delay")
+
 
 def error_of(resp: Response) -> tuple[str | None, str]:
     """(error code, message) from a RailRadar error body, as far as it can be read."""

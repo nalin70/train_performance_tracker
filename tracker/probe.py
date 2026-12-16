@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .config import IST
 from .railradar_api import RailRadarClient, error_of
 
-IST = timezone(timedelta(hours=5, minutes=30))
 
 # Fields we hope to find per station, and what the tracker would use them for.
 WANTED = {

@@ -15,7 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .config import Config, Train
+from .config import Config, Train, now_ist
 
 BUCKETS = [
     ("on_time", "On time (≤15m)"),
@@ -227,7 +227,7 @@ def train_stats(conn: sqlite3.Connection, config: Config, train: Train, today: d
 
 
 def compute_all(conn: sqlite3.Connection, config: Config, today: date | None = None) -> dict:
-    today = today or date.today()
+    today = today or now_ist().date()
     trains = [train_stats(conn, config, t, today) for t in config.trains]
     # Rank by on-time % at destination; trains without data go last.
     trains.sort(key=lambda t: (t["destination_summary"]["on_time_pct"] is None,

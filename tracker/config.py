@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+
+# Timetables are in Indian time. Use this clock everywhere, never the machine's: the collector may
+# run on a UTC server (GitHub Actions), 5.5 hours behind India.
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist() -> datetime:
+    """Current time in India, without tzinfo (matches the naive timetable datetimes)."""
+    return datetime.now(IST).replace(tzinfo=None)
 
 
 @dataclass(frozen=True)

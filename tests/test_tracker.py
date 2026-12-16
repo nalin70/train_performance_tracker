@@ -173,8 +173,19 @@ class ManualAndSiteTests(unittest.TestCase):
                           run_dates=dates, now=datetime(2026, 1, 10))
         data = stats.compute_all(conn, CONFIG, today=date(2026, 1, 8))
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "train").mkdir()
+            (Path(tmp) / "train" / "90001.html").write_text("old placeholder")
             out = site.build_site(data, tmp)
+            self.assertFalse((out / "train" / "90001.html").exists())   # untracked trains are unpublished
+            index = (out / "index.html").read_text(encoding="utf-8")
             html = (out / "train" / "1.html").read_text(encoding="utf-8")
+            # relative links, so the site works from disk and under user.github.io/repo/
+            self.assertIn('href="style.css"', index)
+            self.assertIn('href="train/1.html"', index)
+            self.assertIn('href="../style.css"', html)
+            self.assertIn('href="../index.html"', html)
+            for page_html in (index, html):
+                self.assertNotIn('href="/', page_html)
             self.assertIn("9 out of 10 days", html)
             self.assertIn("Data from 6 runs since 2026-01-01", html)
             self.assertTrue((out / "index.html").exists())
@@ -186,7 +197,8 @@ class LiveSearchServerTests(unittest.TestCase):
         import json, threading, urllib.request
         from http.server import ThreadingHTTPServer
         from tracker.railradar_api import Response
-        from tracker.server import LiveCache, make_handler
+        from tracker.routes import ResponseStore, RouteService
+        from tracker.server import make_handler
 
         calls = []
 
@@ -196,14 +208,19 @@ class LiveSearchServerTests(unittest.TestCase):
                 if train == "404":
                     return Response(404, {}, '{"success":false,"error":{"code":"TRAIN_NOT_FOUND","message":"nope"}}')
                 return Response(200, {"X-RateLimit-Remaining-Month": "42"},
-                                '{"success":true,"data":{"trainNumber":"%s","route":[]}}' % train)
+                                '{"success":true,"data":{"trainNumber":"%s","startDate":"%s","route":[]}}'
+                                % (train, run_date or "2026-12-14"))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Path(tmp), FakeClient, LiveCache()))
+        now = [datetime(2026, 12, 15, 12, 0)]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = ResponseStore(Path(tmp) / "t.db", clock=lambda: now[0])
+            routes = RouteService(FakeClient, store)
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Path(tmp), routes))
             httpd.RequestHandlerClass.log_message = lambda *a: None
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
-            get = lambda path: json.load(urllib.request.urlopen(base + path))
+            get = lambda path: json.load(urllib.request.urlopen(
+                urllib.request.Request(base + path, headers={"X-Tracker": "1"})))
             try:
                 first = get("/api/live?train=12919&date=2026-12-13")
                 second = get("/api/live?train=12919&date=2026-12-13")
@@ -211,17 +228,270 @@ class LiveSearchServerTests(unittest.TestCase):
                 self.assertTrue(second["cached"])
                 self.assertEqual(first["body"]["data"]["trainNumber"], "12919")
                 self.assertEqual(first["quota"], {"X-RateLimit-Remaining-Month": "42"})
-                self.assertEqual(len(calls), 1)                      # repeat came from cache
+                self.assertEqual(len(calls), 1)                      # repeat came from the database
+                self.assertEqual(second["fetchedAt"], "2026-12-15 12:00:00")
+                too_soon = get("/api/live?train=12919&date=2026-12-13&refresh=1")
+                self.assertEqual(too_soon["error_code"], "TOO_SOON")  # double-click protection
+                now[0] += timedelta(minutes=5)
+                fresh = get("/api/live?train=12919&date=2026-12-13&refresh=1")
+                self.assertFalse(fresh["cached"])
+                self.assertEqual(fresh["fetchedAt"], "2026-12-15 12:05:00")
+                self.assertEqual(len(calls), 2)
+                cur = get("/api/live?train=12853")                   # current run, also kept by journey date
+                self.assertEqual(store.get("live", "12853|2026-12-14")["body"], cur["body"])
                 miss = get("/api/live?train=404")
                 self.assertEqual((miss["ok"], miss["error_code"]), (False, "TRAIN_NOT_FOUND"))
-                with self.assertRaises(urllib.error.HTTPError):     # bad input never reaches the API
-                    urllib.request.urlopen(base + "/api/live?train=12;rm")
-                self.assertEqual(len(calls), 2)
+                self.assertIsNone(store.get("live", "404|current"))  # failures are never stored
+                bad = get("/api/live?train=12;rm")                   # bad input never reaches the API
+                self.assertFalse(bad["ok"])
+                with self.assertRaises(urllib.error.HTTPError) as ctx:  # no header: other sites can't spend quota
+                    urllib.request.urlopen(base + "/api/live?train=777")
+                self.assertEqual(ctx.exception.code, 403)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:  # DNS rebinding: a foreign Host is refused
+                    urllib.request.urlopen(urllib.request.Request(base + "/api/live?train=778",
+                                                                  headers={"X-Tracker": "1", "Host": "evil.example:8000"}))
+                self.assertEqual(ctx.exception.code, 403)
+                self.assertEqual(len(calls), 4)
                 html = urllib.request.urlopen(base + "/search").read().decode()
-                self.assertIn("Live train search", html)
+                self.assertIn("Live train status", html)
+                self.assertIn('class="item active" href="/search"', html)     # nav marks the current page
+                home = urllib.request.urlopen(base + "/").read().decode()
+                self.assertIn("Find trains on your route", home)              # route search is the home page
+                self.assertIn('id="from"', home)
+                self.assertIn('class="item active" href="/"', home)
+                self.assertEqual(urllib.request.urlopen(base + "/route").read().decode(), home)
+                for asset in ("/style.css", "/static/common.js", "/static/route.js", "/static/live.js", "/static/profile.js"):
+                    self.assertEqual(urllib.request.urlopen(base + asset).status, 200)
+                with self.assertRaises(urllib.error.HTTPError):                 # only whitelisted files
+                    urllib.request.urlopen(base + "/static/../server.py")
+                self.assertIn("Style guide", urllib.request.urlopen(base + "/styleguide").read().decode())
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+
+
+class RouteSearchTests(unittest.TestCase):
+    BETWEEN = {"success": True, "data": {"from": {"code": "DURG", "name": "Durg"}, "to": {"code": "JBP", "name": "Jabalpur"},
+               "count": 2, "trains": [
+        {"train": {"number": "12853", "name": "Amarkantak Express", "type": "SF", "runDays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]},
+         "from": {"code": "DURG", "departure": "18:25", "day": 1}, "to": {"code": "JBP", "arrival": "04:15", "day": 2},
+         "duration": 590, "distance": 549.2, "totalHaltsBetween": 14},
+        {"train": {"number": "11701", "name": "Mook Mati Express", "type": "Mail", "runDays": ["mon", "wed"]},
+         "from": {"code": "DURG", "departure": "15:27", "day": 1}, "to": {"code": "JBP", "arrival": "22:45", "day": 1},
+         "duration": 438, "distance": 371.5, "totalHaltsBetween": 6}]}}
+    DELAY = {"success": True, "data": {"summary": {"punctualityPercentage": 0, "averageArrivalDelayMinutes": 131},
+             "route": [{"stationCode": "DURG", "departureDelayMinutes": 90, "arrivalDelayMinutes": 84},
+                       {"stationCode": "JBP", "arrivalDelayMinutes": 182, "departureDelayMinutes": 0}]}}
+    SCHEDULE = {"success": True, "data": {"train": {"number": "11701", "name": "Mook Mati Express", "runDays": ["mon", "wed"]},
+                "route": [
+        {"station": {"code": "R", "name": "Raipur Jn"}, "isHalt": True, "departure": "14:35", "departureDay": 1},
+        {"station": {"code": "XX"}, "isHalt": False, "arrival": "14:50", "arrivalDay": 1},
+        {"station": {"code": "DURG", "name": "Durg"}, "isHalt": True, "arrival": "15:22", "arrivalDay": 1, "departure": "15:27", "departureDay": 1},
+        {"station": {"code": "G", "name": "Gondia Jn"}, "isHalt": True, "arrival": "17:45", "arrivalDay": 1},
+        {"station": {"code": "JBP", "name": "Jabalpur"}, "isHalt": True, "arrival": "00:45", "arrivalDay": 2}]}}
+
+    def setUp(self):
+        import json
+        from tracker.railradar_api import Response
+        from tracker.routes import ResponseStore, RouteService
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        root = Path(self.tmp.name)
+        self.config_path = root / "trains.json"
+        self.config_path.write_text(json.dumps({"corridor": "Example corridor", "trains": [
+            {"train_no": "90001", "name": "Example Morning Express",
+             "stations": [{"code": "AAA", "sched": "06:00"}, {"code": "BBB", "sched": "08:00"}]}]}), encoding="utf-8")
+        self.calls = []
+        test = self
+
+        class Fake:
+            def between(self, f, t): test.calls.append("between"); return Response(200, {}, json.dumps(test.BETWEEN))
+            def delay(self, n):
+                test.calls.append("delay " + n)
+                if test.delay_fails:
+                    return Response(500, {}, '{"error":{"code":"INTERNAL","message":"down"}}')
+                return Response(200, {}, json.dumps(test.DELAY))
+            def schedule(self, n): test.calls.append("schedule " + n); return Response(200, {}, json.dumps(test.SCHEDULE))
+            def stations(self):
+                test.calls.append("stations")
+                return Response(200, {}, json.dumps({"success": True, "data": {
+                    "DURG": "Durg", "JBP": "Jabalpur", "R": "Raipur Jn", "DGG": "Dongargarh",
+                    "BPHB": "Bhilai Power House", "BIA": "Bhilai", "MML": "Madan Mahal"}}))
+
+        self.delay_fails = False
+        self.now = datetime(2026, 12, 15, 12, 0)
+        self.store = ResponseStore(root / "t.db", clock=lambda: self.now)
+        self.svc = RouteService(Fake, self.store, self.config_path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_search_sorted_with_averages_and_cached(self):
+        r = self.svc.search("durg", "JBP")
+        self.assertEqual([t["number"] for t in r["trains"]], ["11701", "12853"])   # by departure time
+        a = r["trains"][0]["average"]
+        self.assertEqual((a["departureDelayAtFrom"], a["arrivalDelayAtTo"], a["punctualityPercentage"]), (90, 182, 0))
+        self.assertEqual(r["requestsSpent"], 3)
+        again = self.svc.search("DURG", "JBP")
+        self.assertEqual(again["requestsSpent"], 0)                                  # all from disk cache
+        self.assertEqual(len(self.calls), 3)
+
+    def test_station_suggestions_ranked_and_fetched_once(self):
+        names = lambda q: [x["code"] for x in self.svc.suggest_stations(q)["stations"]]
+        self.assertEqual(names("jbp"), ["JBP"])                       # exact code first
+        self.assertEqual(names("Jabal"), ["JBP"])                     # name prefix
+        self.assertEqual(names("bhilai"), ["BPHB", "BIA"])            # list order kept within a rank
+        self.assertEqual(names("power"), ["BPHB"])                    # start of a later word
+        self.assertEqual(names("D")[:2], ["DURG", "DGG"])             # code prefixes before names
+        self.assertEqual(names("mahal"), ["MML"])
+        self.assertEqual(names("zzz"), [])
+        self.assertEqual(names(""), [])
+        self.assertEqual(self.calls.count("stations"), 1)             # typing never costs a request
+
+    def test_bad_stations_rejected_before_any_request(self):
+        from tracker.routes import RouteError
+        for frm, to in (("DU RG", "JBP"), ("DURG", "DURG"), ("", "JBP")):
+            with self.assertRaises(RouteError):
+                self.svc.search(frm, to)
+        self.assertEqual(self.calls, [])
+
+    def test_track_writes_config_and_drops_placeholders(self):
+        import json
+        from tracker.config import load_config
+        r = self.svc.track("11701", "DURG", "JBP")
+        self.assertEqual(r["removedPlaceholders"], ["90001"])
+        cfg = load_config(self.config_path)
+        self.assertEqual(cfg.corridor, "Durg – Jabalpur")
+        (t,) = cfg.trains
+        self.assertEqual([s.code for s in t.stations], ["R", "DURG", "JBP"])          # origin, from, to=destination
+        self.assertEqual(t.stations[0].sched.strftime("%H:%M"), "14:35")              # origin uses departure
+        self.assertEqual((t.stations[2].sched.strftime("%H:%M"), t.stations[2].day), ("00:45", 1))
+        self.assertEqual(t.runs_on, (0, 2))
+        # tracking it again for another pair merges key stations in route order
+        self.svc.track("11701", "DURG", "G")
+        stations = json.loads(self.config_path.read_text(encoding="utf-8"))["trains"][0]["stations"]
+        self.assertEqual([s["code"] for s in stations], ["R", "DURG", "G", "JBP"])
+        self.assertEqual(self.calls.count("schedule 11701"), 1)                      # timetable cached
+
+    def test_profile_untracked_shows_railradar_and_track_button(self):
+        from tracker.profile import render_profile
+        status, html = render_profile("11701", self.svc, None, set())
+        self.assertEqual(status, 200)
+        self.assertIn("11701 Mook Mati Express", html)
+        self.assertIn("Track this train", html)
+        self.assertIn("not our measurements", html)
+        self.assertIn("Gondia Jn", html)            # every halt listed
+        self.assertNotIn(">XX<", html)              # non-stopping points left out
+        self.assertIn("3h 2m", html)                # RailRadar average at JBP (182 min)
+        self.assertIn("used 2 API request(s)", html)
+        self.now += timedelta(days=60)                  # stored data never expires
+        _, again = render_profile("11701", self.svc, None, set())
+        self.assertIn("0 requests", again)
+        self.assertIn("Timetable fetched 2026-12-15 12:00", again)
+        self.assertIn('Refresh train data <span class="cost">2 req</span>', again)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_profile_tracked_includes_measured_stats(self):
+        from tracker.profile import render_profile
+        conn = fresh_db()
+        dates = [date(2026, 1, 1) + timedelta(days=i) for i in range(6)]
+        collector.collect(conn, CONFIG, FixedSource({d: 10 for d in dates}), run_dates=dates, now=datetime(2026, 1, 10))
+        data = stats.compute_all(conn, CONFIG, today=date(2026, 1, 8))
+        status, html = render_profile("11701", self.svc, (data["trains"][0], data), {"DURG", "JBP"})
+        self.assertEqual(status, 200)
+        self.assertIn("Tracked", html)
+        self.assertNotIn('id="track"', html)              # no Track button
+        self.assertIn("Data from 6 runs", html)     # measured section from our database
+        self.assertIn("key station", html)
+
+    def test_profile_unknown_train(self):
+        from tracker.profile import render_profile
+        from tracker.railradar_api import Response
+        self.svc.client_factory = lambda: type("C", (), {
+            "schedule": lambda s, n: Response(404, {}, '{"error":{"code":"TRAIN_NOT_FOUND","message":"nope"}}'),
+            "delay": lambda s, n: Response(404, {}, '{"error":{"code":"TRAIN_NOT_FOUND","message":"nope"}}')})()
+        status, html = render_profile("99999", self.svc, None, set())
+        self.assertEqual(status, 404)
+        self.assertIn("TRAIN_NOT_FOUND", html)
+
+    def test_search_is_free_forever_after_first_fetch(self):
+        self.svc.search("DURG", "JBP")
+        self.now += timedelta(days=30)
+        again = self.svc.search("DURG", "JBP")
+        self.assertEqual(again["requestsSpent"], 0)
+        self.assertEqual(again["fetchedAt"], "2026-12-15 12:00:00")
+        self.now += timedelta(minutes=1)
+        refreshed = self.svc.search("DURG", "JBP", refresh=True)  # refresh = list only (1 request)
+        self.assertEqual(refreshed["requestsSpent"], 1)
+
+    def test_refresh_train_spends_two_and_replaces_data(self):
+        self.svc.schedule("11701"); self.svc.delay("11701")
+        self.now += timedelta(minutes=2)
+        self.DELAY = {"success": True, "data": {"summary": {"punctualityPercentage": 50}, "route": []}}
+        r = self.svc.refresh_train("11701")
+        self.assertEqual((r["requestsSpent"], r["errors"]), (2, {}))
+        self.assertEqual(r["fetchedAt"]["delay"], "2026-12-15 12:02:00")
+        self.assertEqual(self.svc.average_at("11701", "DURG", "JBP")["punctualityPercentage"], 50)
+
+    def test_failed_refresh_keeps_old_copy(self):
+        self.svc.delay("11701")
+        self.now += timedelta(minutes=2)
+        self.delay_fails = True
+        r = self.svc.refresh_train("11701")              # timetable worked, averages failed
+        self.assertIn("delay", r["errors"])
+        self.assertEqual(self.svc.average_at("11701", "DURG", "JBP")["punctualityPercentage"], 0)
+        self.assertEqual(self.svc.fetched_at("delay", "11701"), "2026-12-15 12:00:00")
+
+    def test_refresh_twice_within_a_minute_is_refused(self):
+        from tracker.routes import RouteError
+        self.svc.schedule("11701"); self.svc.delay("11701")
+        self.now += timedelta(seconds=20)
+        with self.assertRaises(RouteError):
+            self.svc.refresh_train("11701")
+        self.assertEqual(len(self.calls), 2)              # no API call spent
+
+    def test_network_error_becomes_a_clear_error(self):
+        from tracker.railradar_api import RailRadarError
+        from tracker.routes import RouteError
+        from tracker.profile import render_profile
+        from tracker.routes import RouteService
+
+        class Offline:
+            def __getattr__(self, name):
+                def fail(*a):
+                    raise RailRadarError("network error: offline")
+                return fail
+
+        svc = RouteService(Offline, self.store, self.config_path)
+        with self.assertRaises(RouteError) as ctx:
+            svc.schedule("11701")
+        self.assertEqual((ctx.exception.code, ctx.exception.status), ("NETWORK", 502))
+        status, html = render_profile("11701", svc, None)             # a page, not a dropped connection
+        self.assertEqual(status, 502)
+        self.assertIn("Could not reach RailRadar", html)
+
+    def test_same_missing_answer_is_paid_once_under_concurrency(self):
+        import json, threading, time
+        from tracker.railradar_api import Response
+        from tracker.routes import RouteService
+        calls = []
+
+        class Slow:
+            def stations(self):
+                calls.append(1)
+                time.sleep(0.2)                                       # the 330 KB download takes a while
+                return Response(200, {}, json.dumps({"data": {"JBP": "Jabalpur"}}))
+
+        svc = RouteService(Slow, self.store, self.config_path)
+        threads = [threading.Thread(target=svc.suggest_stations, args=(q,)) for q in ("j", "ja", "jab")]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(len(calls), 1)
+
+    def test_track_rejects_station_not_on_route(self):
+        from tracker.routes import RouteError
+        with self.assertRaises(RouteError):
+            self.svc.track("11701", "DURG", "NDLS")
 
 
 if __name__ == "__main__":

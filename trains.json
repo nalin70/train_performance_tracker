@@ -1,35 +1,54 @@
 {
-  "corridor": "Example corridor (replace with the trains you ride)",
+  "corridor": "Durg – Jabalpur",
   "on_time_minutes": 15,
   "min_runs_for_percentiles": 20,
   "trains": [
     {
-      "train_no": "90001",
-      "name": "Example Morning Express",
+      "train_no": "11701",
+      "name": "Mook Mati Express",
       "stations": [
-        {"code": "AAA", "name": "Alpha Junction", "sched": "06:00"},
-        {"code": "BBB", "name": "Bravo", "sched": "08:45"},
-        {"code": "CCC", "name": "Charlie Cantt", "sched": "11:10"},
-        {"code": "DDD", "name": "Delta Terminus", "sched": "13:30"}
+        {
+          "code": "R",
+          "name": "Raipur Jn",
+          "sched": "14:35",
+          "day": 0
+        },
+        {
+          "code": "DURG",
+          "name": "Durg",
+          "sched": "15:22",
+          "day": 0
+        },
+        {
+          "code": "JBP",
+          "name": "Jabalpur",
+          "sched": "22:45",
+          "day": 0
+        }
       ]
     },
     {
-      "train_no": "90002",
-      "name": "Example Overnight Mail",
+      "train_no": "12853",
+      "name": "Amarkantak Express",
       "stations": [
-        {"code": "AAA", "name": "Alpha Junction", "sched": "21:15"},
-        {"code": "BBB", "name": "Bravo", "sched": "00:20", "day": 1},
-        {"code": "DDD", "name": "Delta Terminus", "sched": "05:45", "day": 1}
-      ]
-    },
-    {
-      "train_no": "90003",
-      "name": "Example Intercity",
-      "runs_on": ["mon", "wed", "fri", "sat"],
-      "stations": [
-        {"code": "AAA", "name": "Alpha Junction", "sched": "14:00"},
-        {"code": "CCC", "name": "Charlie Cantt", "sched": "17:35"},
-        {"code": "DDD", "name": "Delta Terminus", "sched": "19:50"}
+        {
+          "code": "DURG",
+          "name": "Durg",
+          "sched": "18:25",
+          "day": 0
+        },
+        {
+          "code": "JBP",
+          "name": "Jabalpur",
+          "sched": "04:15",
+          "day": 1
+        },
+        {
+          "code": "BPL",
+          "name": "Bhopal Jn",
+          "sched": "10:30",
+          "day": 1
+        }
       ]
     }
   ]

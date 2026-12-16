@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import collector, db, site, stats
-from .config import load_config
+from .config import load_config, now_ist
 from .sources import DemoSource, ManualCSVSource
 
 
@@ -63,7 +63,7 @@ def cmd_demo(args):
     """Fill the database with N days of synthetic history to try the site out."""
     config, conn = _open(args)
     source = DemoSource()
-    today = date.today()
+    today = now_ist().date()
     for back in range(args.days, 0, -1):
         d = today - timedelta(days=back)
         # Pretend the collector ran the morning after each journey.
@@ -100,9 +100,34 @@ def cmd_probe(args):
 
 def cmd_serve(args):
     from .server import serve
-    config, conn = _open(args)
-    site.build_site(stats.compute_all(conn, config), args.out)
-    serve(args.out, args.host, args.port)
+    def rebuild():
+        config, conn = _open(args)  # re-reads trains.json, so newly tracked trains appear
+        site.build_site(stats.compute_all(conn, config), args.out)
+        conn.close()
+
+    def profile_data(train_no):
+        """Measured stats for a tracked train: ((train stats, all stats), key station codes)."""
+        config, conn = _open(args)
+        try:
+            train = next((t for t in config.trains if t.train_no == train_no), None)
+            if train is None:
+                return None, set()
+            data = stats.compute_all(conn, config)
+            t = next(x for x in data["trains"] if x["train_no"] == train_no)
+            return (t, data), {s.code for s in train.stations}
+        finally:
+            conn.close()
+
+    def home_data():
+        config, conn = _open(args)
+        try:
+            return stats.compute_all(conn, config)
+        finally:
+            conn.close()
+
+    rebuild()
+    serve(args.out, args.host, args.port, config_path=args.config, db_path=args.db,
+          on_tracked=rebuild, profile_data=profile_data, home_data=home_data)
 
 
 def cmd_build(args):

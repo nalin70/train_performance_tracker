@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   error       TEXT
 );
 
+-- Every successful RailRadar answer, stored so pages never spend a request twice.
+-- Rows never expire; they are replaced only when the user asks for a refresh.
+CREATE TABLE IF NOT EXISTS api_responses (
+  kind        TEXT NOT NULL,      -- schedule | delay | between | live
+  key         TEXT NOT NULL,      -- train no; "DURG>JBP"; "12853|2026-12-14" or "12853|current"
+  fetched_at  DATETIME NOT NULL,  -- IST
+  body        TEXT NOT NULL,      -- raw JSON as received
+  PRIMARY KEY (kind, key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_obs_train_date ON observations (train_no, run_date);
 CREATE INDEX IF NOT EXISTS idx_runs_train ON collector_runs (train_no, ran_at);
 """

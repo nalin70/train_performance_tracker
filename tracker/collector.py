@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .config import Config, Train
+from .config import Config, Train, now_ist
 from .sources import Source, SourceError, StationReading
 
 log = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ def collect(conn: sqlite3.Connection, config: Config, source: Source, *,
             now: datetime | None = None, lookback_days: int = 3, force: bool = False,
             raw_dir: Path | None = None) -> CollectSummary:
     check_no_mixing(conn, source)
-    now = now or datetime.now()
+    now = now or now_ist()
     summary = CollectSummary()
     trains =[config.train(n) for n in train_nos] if train_nos else list(config.trains)
     first_request = True
@@ -146,7 +146,7 @@ def collect(conn: sqlite3.Connection, config: Config, source: Source, *,
 def health_check(conn: sqlite3.Connection, config: Config, now: datetime | None = None,
                  max_age_hours: int = 26) -> list[str]:
     """The daily "did it run?" check. Returns a list of problems (empty = healthy)."""
-    now = now or datetime.now()
+    now = now or now_ist()
     cutoff = _iso(now - timedelta(hours=max_age_hours))
     problems = []
     for t in config.trains:
