@@ -1,4 +1,3 @@
-import sqlite3
 import tempfile
 import urllib.error
 import unittest
@@ -9,6 +8,37 @@ from tracker import collector, db, site, stats
 from tracker.config import Config, Station, Train
 from tracker.sources import FetchResult, Source, SourceError, StationReading
 from tracker.sources.manual import ManualCSVSource
+from tracker.railradar_api import env_value
+
+# Tests that touch the database use MYSQL_TEST_DATABASE and wipe its tables, so it must never be
+# the real MYSQL_DATABASE. Without it, those tests are skipped.
+TEST_DB = env_value("MYSQL_TEST_DATABASE")
+needs_db = unittest.skipUnless(TEST_DB, "set MYSQL_TEST_DATABASE in .env to run database tests")
+_test_conns = []
+
+
+def setUpModule():
+    if not TEST_DB:
+        return
+    if TEST_DB == env_value("MYSQL_DATABASE"):
+        raise RuntimeError("MYSQL_TEST_DATABASE must differ from MYSQL_DATABASE: tests delete its data.")
+    conn = db.connect(TEST_DB)  # drop once per run so schema changes apply; nothing else is connected yet
+    for table in ("train_stations", "observations", "collector_runs", "api_responses", "trains"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    db.init_db(conn)
+    conn.close()
+
+
+def reset_test_db() -> str:
+    """Empty every table of the test database. DELETE, not DROP: a stray open connection can't block it."""
+    while _test_conns:
+        _test_conns.pop().close()
+    conn = db.connect(TEST_DB)
+    for table in ("train_stations", "observations", "collector_runs", "api_responses", "trains"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()
+    conn.close()
+    return TEST_DB
 
 OVERNIGHT = Train("1", "Overnight", (
     Station("AAA", "Alpha", time(22, 0)),
@@ -39,9 +69,8 @@ class FixedSource(Source):
 
 
 def fresh_db():
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    db.init_db(conn)
+    conn = db.connect(reset_test_db())
+    _test_conns.append(conn)
     db.sync_trains(conn, [OVERNIGHT])
     return conn
 
@@ -68,6 +97,7 @@ class PercentileTests(unittest.TestCase):
 
 
 class CollectorTests(unittest.TestCase):
+    @needs_db
     def test_midnight_crossing_delay(self):
         conn = fresh_db()
         d = date(2026, 1, 10)
@@ -77,6 +107,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(rows["CCC"]["scheduled_arr"], "2026-01-11 06:00")
         self.assertEqual(rows["CCC"]["run_date"], "2026-01-10")
 
+    @needs_db
     def test_failures_logged_and_skips_complete(self):
         conn = fresh_db()
         d1, d2 = date(2026, 1, 10), date(2026, 1, 11)
@@ -97,6 +128,7 @@ class CollectorTests(unittest.TestCase):
 
 
 class DemoSafetyTests(unittest.TestCase):
+    @needs_db
     def test_demo_and_real_data_never_mix(self):
         from tracker.sources import DemoSource
         d = date(2026, 1, 10)
@@ -113,21 +145,22 @@ class DemoSafetyTests(unittest.TestCase):
             collector.collect(conn, CONFIG, DemoSource(failure_rate=0), run_dates=[d], now=now, force=True)
         self.assertEqual({r[0] for r in conn.execute("SELECT source FROM observations")}, {"fixed"})
 
+    @needs_db
     def test_collect_without_source_writes_nothing(self):
         import contextlib, io
         from tracker.cli import main
-        # The CLI keeps its connection open until exit; on Windows that locks the file.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            dbp = str(Path(tmp) / "t.db")
+            dbname = reset_test_db()
             with contextlib.redirect_stderr(io.StringIO()):
-                code = main(["--db", dbp, "collect", "--raw-dir", str(Path(tmp) / "raw")])
+                code = main(["--db", dbname, "collect", "--raw-dir", str(Path(tmp) / "raw")])
             self.assertEqual(code, 2)
-            conn = db.connect(dbp)
+            conn = db.connect(dbname)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0], 0)
             conn.close()
 
 
 class StatsTests(unittest.TestCase):
+    @needs_db
     def test_gaps_are_not_on_time(self):
         conn = fresh_db()
         start = date(2026, 1, 1)
@@ -144,6 +177,7 @@ class StatsTests(unittest.TestCase):
         self.assertTrue(dest["enough_data"])
         self.assertEqual(t["headline"], "9 out of 10 days this train reaches Charlie within 5m of schedule.")
 
+    @needs_db
     def test_percentiles_hidden_below_min(self):
         conn = fresh_db()
         d = date(2026, 1, 1)
@@ -166,6 +200,7 @@ class ManualAndSiteTests(unittest.TestCase):
             self.assertEqual(collector.delay_minutes(by["BBB"]), -10)
             self.assertEqual(collector.delay_minutes(by["CCC"]), 80)
 
+    @needs_db
     def test_site_builds(self):
         conn = fresh_db()
         dates = [date(2026, 1, 1) + timedelta(days=i) for i in range(6)]
@@ -192,13 +227,33 @@ class ManualAndSiteTests(unittest.TestCase):
 
 
 
+class ConnectionTests(unittest.TestCase):
+    def test_rows_read_by_name_and_position(self):
+        class Raw:
+            description = (("run_date",), ("n",))
+            rows = [("2026-12-01", 3)]
+            def execute(self, sql, params): self.sql = sql
+            def fetchone(self): return self.rows[0]
+            def fetchall(self): return list(self.rows)
+        raw = Raw()
+        conn = db.Connection(type("C", (), {"cursor": lambda self: raw})())
+        row = conn.execute("SELECT run_date, COUNT(*) AS n FROM t WHERE x = %s", ("a",)).fetchone()
+        self.assertEqual((row[0], row["n"]), ("2026-12-01", 3))
+        self.assertEqual([r["run_date"] for r in conn.execute("SELECT 1")], ["2026-12-01"])
+
+    def test_mysql_schema_splits_into_statements(self):
+        stmts = [s for s in db.SCHEMA.split(";") if s.strip()]
+        self.assertEqual(len(stmts), 5)
+        self.assertTrue(all(s.strip().startswith("CREATE TABLE IF NOT EXISTS") for s in stmts))
+
+
 class LiveSearchServerTests(unittest.TestCase):
+    @needs_db
     def test_live_endpoint_proxies_and_caches(self):
-        import json, threading, urllib.request
-        from http.server import ThreadingHTTPServer
+        from fastapi.testclient import TestClient
         from tracker.railradar_api import Response
         from tracker.routes import ResponseStore, RouteService
-        from tracker.server import make_handler
+        from tracker.server import make_app
 
         calls = []
 
@@ -213,64 +268,88 @@ class LiveSearchServerTests(unittest.TestCase):
 
         now = [datetime(2026, 12, 15, 12, 0)]
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            store = ResponseStore(Path(tmp) / "t.db", clock=lambda: now[0])
+            store = ResponseStore(reset_test_db(), clock=lambda: now[0])
             routes = RouteService(FakeClient, store)
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Path(tmp), routes))
-            httpd.RequestHandlerClass.log_message = lambda *a: None
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
-            base = f"http://127.0.0.1:{httpd.server_address[1]}"
-            get = lambda path: json.load(urllib.request.urlopen(
-                urllib.request.Request(base + path, headers={"X-Tracker": "1"})))
-            try:
-                first = get("/api/live?train=12919&date=2026-12-13")
-                second = get("/api/live?train=12919&date=2026-12-13")
-                self.assertTrue(first["ok"]) ; self.assertFalse(first["cached"])
-                self.assertTrue(second["cached"])
-                self.assertEqual(first["body"]["data"]["trainNumber"], "12919")
-                self.assertEqual(first["quota"], {"X-RateLimit-Remaining-Month": "42"})
-                self.assertEqual(len(calls), 1)                      # repeat came from the database
-                self.assertEqual(second["fetchedAt"], "2026-12-15 12:00:00")
-                too_soon = get("/api/live?train=12919&date=2026-12-13&refresh=1")
-                self.assertEqual(too_soon["error_code"], "TOO_SOON")  # double-click protection
-                now[0] += timedelta(minutes=5)
-                fresh = get("/api/live?train=12919&date=2026-12-13&refresh=1")
-                self.assertFalse(fresh["cached"])
-                self.assertEqual(fresh["fetchedAt"], "2026-12-15 12:05:00")
-                self.assertEqual(len(calls), 2)
-                cur = get("/api/live?train=12853")                   # current run, also kept by journey date
-                self.assertEqual(store.get("live", "12853|2026-12-14")["body"], cur["body"])
-                miss = get("/api/live?train=404")
-                self.assertEqual((miss["ok"], miss["error_code"]), (False, "TRAIN_NOT_FOUND"))
-                self.assertIsNone(store.get("live", "404|current"))  # failures are never stored
-                bad = get("/api/live?train=12;rm")                   # bad input never reaches the API
-                self.assertFalse(bad["ok"])
-                with self.assertRaises(urllib.error.HTTPError) as ctx:  # no header: other sites can't spend quota
-                    urllib.request.urlopen(base + "/api/live?train=777")
-                self.assertEqual(ctx.exception.code, 403)
-                with self.assertRaises(urllib.error.HTTPError) as ctx:  # DNS rebinding: a foreign Host is refused
-                    urllib.request.urlopen(urllib.request.Request(base + "/api/live?train=778",
-                                                                  headers={"X-Tracker": "1", "Host": "evil.example:8000"}))
-                self.assertEqual(ctx.exception.code, 403)
-                self.assertEqual(len(calls), 4)
-                html = urllib.request.urlopen(base + "/search").read().decode()
-                self.assertIn("Live train status", html)
-                self.assertIn('class="item active" href="/search"', html)     # nav marks the current page
-                home = urllib.request.urlopen(base + "/").read().decode()
-                self.assertIn("Find trains on your route", home)              # route search is the home page
-                self.assertIn('id="from"', home)
-                self.assertIn('class="item active" href="/"', home)
-                self.assertEqual(urllib.request.urlopen(base + "/route").read().decode(), home)
-                for asset in ("/style.css", "/static/common.js", "/static/route.js", "/static/live.js", "/static/profile.js"):
-                    self.assertEqual(urllib.request.urlopen(base + asset).status, 200)
-                with self.assertRaises(urllib.error.HTTPError):                 # only whitelisted files
-                    urllib.request.urlopen(base + "/static/../server.py")
-                self.assertIn("Style guide", urllib.request.urlopen(base + "/styleguide").read().decode())
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+            client = TestClient(make_app(Path(tmp), routes), base_url="http://127.0.0.1:8000")
+            get = lambda path: client.get(path, headers={"X-Tracker": "1"}).json()
+            first = get("/api/live?train=12919&date=2026-12-13")
+            second = get("/api/live?train=12919&date=2026-12-13")
+            self.assertTrue(first["ok"]) ; self.assertFalse(first["cached"])
+            self.assertTrue(second["cached"])
+            self.assertEqual(first["body"]["data"]["trainNumber"], "12919")
+            self.assertEqual(first["quota"], {"X-RateLimit-Remaining-Month": "42"})
+            self.assertEqual(len(calls), 1)                      # repeat came from the database
+            self.assertEqual(second["fetchedAt"], "2026-12-15 12:00:00")
+            too_soon = get("/api/live?train=12919&date=2026-12-13&refresh=1")
+            self.assertEqual(too_soon["error_code"], "TOO_SOON")  # double-click protection
+            now[0] += timedelta(minutes=5)
+            fresh = get("/api/live?train=12919&date=2026-12-13&refresh=1")
+            self.assertFalse(fresh["cached"])
+            self.assertEqual(fresh["fetchedAt"], "2026-12-15 12:05:00")
+            self.assertEqual(len(calls), 2)
+            cur = get("/api/live?train=12853")                   # current run, also kept by journey date
+            self.assertEqual(store.get("live", "12853|2026-12-14")["body"], cur["body"])
+            miss = get("/api/live?train=404")
+            self.assertEqual((miss["ok"], miss["error_code"]), (False, "TRAIN_NOT_FOUND"))
+            self.assertIsNone(store.get("live", "404|current"))  # failures are never stored
+            bad = get("/api/live?train=12;rm")                   # bad input never reaches the API
+            self.assertFalse(bad["ok"])
+            # no header: other sites can't spend quota
+            self.assertEqual(client.get("/api/live?train=777").status_code, 403)
+            # DNS rebinding: a foreign Host is refused
+            self.assertEqual(client.get("/api/live?train=778", headers={"X-Tracker": "1", "Host": "evil.example:8000"}).status_code, 400)
+            self.assertEqual(len(calls), 4)
+            html = client.get("/search").text
+            self.assertIn("Live train status", html)
+            self.assertIn('class="item active" href="/search"', html)     # nav marks the current page
+            home = client.get("/").text
+            self.assertIn("Find trains on your route", home)              # route search is the home page
+            self.assertIn('id="from"', home)
+            self.assertIn('class="item active" href="/"', home)
+            self.assertEqual(client.get("/route").text, home)
+            for asset in ("/style.css", "/static/common.js", "/static/route.js", "/static/live.js", "/static/profile.js"):
+                self.assertEqual(client.get(asset).status_code, 200)
+            self.assertEqual(client.get("/static/server.py").status_code, 404)  # only whitelisted files
+            self.assertEqual(client.get("/static/..%2Fserver.py").status_code, 404)
+            self.assertIn("Style guide", client.get("/styleguide").text)
+
+    def test_spend_guard_limits_per_ip_and_per_day(self):
+        from tracker.routes import RouteError
+        from tracker.server import SpendGuard, client_ip
+        now = [0.0]
+        g = SpendGuard(per_ip_hour=2, per_day=3, clock=lambda: now[0])
+        client_ip.set("1.1.1.1")
+        g(); g()
+        with self.assertRaises(RouteError) as ctx:
+            g()
+        self.assertEqual(ctx.exception.code, "IP_LIMIT")
+        client_ip.set("2.2.2.2")
+        g()                                                   # another IP still gets through...
+        with self.assertRaises(RouteError) as ctx:            # ...until the site's daily cap
+            g()
+        self.assertEqual(ctx.exception.code, "DAILY_LIMIT")
+        now[0] += 86400                                       # next day: both reset
+        g()
+
+    @needs_db
+    def test_track_needs_admin_token_when_set(self):
+        from fastapi.testclient import TestClient
+        from tracker.routes import ResponseStore, RouteService
+        from tracker.server import make_app
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            routes = RouteService(lambda: None, ResponseStore(reset_test_db()), Path(tmp) / "trains.json")
+            client = TestClient(make_app(Path(tmp), routes, admin_token="s3cret"), base_url="http://localhost")
+            r = client.post("/api/track", json={"train": "12853"}, headers={"X-Tracker": "1"})
+            self.assertEqual(r.status_code, 403)
+            r = client.post("/api/track", content=b"[", headers={"X-Tracker": "1", "X-Admin-Token": "s3cret"})
+            self.assertEqual(r.status_code, 400)                # token accepted, then bad JSON caught
+            self.assertEqual(client.post("/api/track", json={}).status_code, 403)  # no X-Tracker
 
 
 
+
+
+@needs_db
 class RouteSearchTests(unittest.TestCase):
     BETWEEN = {"success": True, "data": {"from": {"code": "DURG", "name": "Durg"}, "to": {"code": "JBP", "name": "Jabalpur"},
                "count": 2, "trains": [
@@ -320,7 +399,7 @@ class RouteSearchTests(unittest.TestCase):
 
         self.delay_fails = False
         self.now = datetime(2026, 12, 15, 12, 0)
-        self.store = ResponseStore(root / "t.db", clock=lambda: self.now)
+        self.store = ResponseStore(reset_test_db(), clock=lambda: self.now)
         self.svc = RouteService(Fake, self.store, self.config_path)
 
     def tearDown(self):
@@ -347,6 +426,14 @@ class RouteSearchTests(unittest.TestCase):
         self.assertEqual(names("zzz"), [])
         self.assertEqual(names(""), [])
         self.assertEqual(self.calls.count("stations"), 1)             # typing never costs a request
+
+    def test_same_city_suggests_free_alternatives(self):
+        self.assertEqual(self.svc.same_city("BIA"), {"city": None, "stations": []})   # list not stored: no request
+        self.assertEqual(self.calls, [])
+        self.svc.station_list()
+        self.assertEqual(self.svc.same_city("BIA"), {"city": "Bhilai", "stations": [{"code": "BPHB", "name": "Bhilai Power House"}]})
+        self.assertEqual(self.svc.same_city("R")["stations"], [])                     # "Jn" is not a city
+        self.assertIsNone(self.svc.search("DURG", "JBP")["alternatives"])             # only when nothing was found
 
     def test_bad_stations_rejected_before_any_request(self):
         from tracker.routes import RouteError

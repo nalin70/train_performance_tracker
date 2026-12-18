@@ -7,12 +7,12 @@ shows as "no data" and never as "on time".
 from __future__ import annotations
 
 import logging
-import sqlite3
 import time as _time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import db
 from .config import Config, Train, now_ist
 from .sources import Source, SourceError, StationReading
 
@@ -35,17 +35,17 @@ class MixedDataError(Exception):
     """Raised when demo data and real data would end up in the same database."""
 
 
-def check_no_mixing(conn: sqlite3.Connection, source: Source) -> None:
+def check_no_mixing(conn: db.Connection, source: Source) -> None:
     """Demo and real observations must never share a database: stats would blend them."""
     sources = {r[0] for r in conn.execute("SELECT DISTINCT source FROM observations")}
     if source.name == "demo" and sources - {"demo"}:
         raise MixedDataError(
             "This database already has real data; refusing to add demo data to it. "
-            "Use a separate --db for demo data.")
+            "Use a separate database (--db NAME) for demo data.")
     if source.name != "demo" and "demo" in sources:
         raise MixedDataError(
             "This database contains demo data; refusing to add real data to it. "
-            "Delete the database (or use a different --db) before collecting real data.")
+            "Empty the database (or use a different --db NAME) before collecting real data.")
 
 
 def delay_minutes(reading: StationReading) -> int | None:
@@ -54,10 +54,10 @@ def delay_minutes(reading: StationReading) -> int | None:
     return round((reading.actual_arr - reading.scheduled_arr).total_seconds() / 60)
 
 
-def is_complete(conn: sqlite3.Connection, train: Train, run_date: date) -> bool:
+def is_complete(conn: db.Connection, train: Train, run_date: date) -> bool:
     """True if every key station already has a final reading for this run."""
     n = conn.execute(
-        "SELECT COUNT(*) FROM observations WHERE train_no = ? AND run_date = ? AND status != 'unknown'",
+        "SELECT COUNT(*) FROM observations WHERE train_no = %s AND run_date = %s AND status != 'unknown'",
         (train.train_no, run_date.isoformat()),
     ).fetchone()[0]
     return n >= len(train.stations)
@@ -75,7 +75,7 @@ def due_run_dates(train: Train, now: datetime, lookback_days: int) -> list[date]
     return out
 
 
-def store_readings(conn: sqlite3.Connection, train: Train, run_date: date,
+def store_readings(conn: db.Connection, train: Train, run_date: date,
                    readings: list[StationReading], source_name: str, fetched_at: datetime) -> None:
     known = {s.code for s in train.stations}
     for r in readings:
@@ -85,11 +85,11 @@ def store_readings(conn: sqlite3.Connection, train: Train, run_date: date,
             """INSERT INTO observations
                  (train_no, run_date, station_code, scheduled_arr, actual_arr, delay_minutes,
                   status, fetched_at, source)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(train_no, run_date, station_code) DO UPDATE SET
-                 scheduled_arr = excluded.scheduled_arr, actual_arr = excluded.actual_arr,
-                 delay_minutes = excluded.delay_minutes, status = excluded.status,
-                 fetched_at = excluded.fetched_at, source = excluded.source""",
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON DUPLICATE KEY UPDATE
+                 scheduled_arr = VALUES(scheduled_arr), actual_arr = VALUES(actual_arr),
+                 delay_minutes = VALUES(delay_minutes), status = VALUES(status),
+                 fetched_at = VALUES(fetched_at), source = VALUES(source)""",
             (
                 train.train_no, run_date.isoformat(), r.station_code,
                 _iso(r.scheduled_arr), _iso(r.actual_arr), delay_minutes(r),
@@ -98,15 +98,15 @@ def store_readings(conn: sqlite3.Connection, train: Train, run_date: date,
         )
 
 
-def log_run(conn: sqlite3.Connection, train_no: str, run_date: date | None,
+def log_run(conn: db.Connection, train_no: str, run_date: date | None,
             success: bool, error: str | None, ran_at: datetime) -> None:
     conn.execute(
-        "INSERT INTO collector_runs (ran_at, train_no, run_date, success, error) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO collector_runs (ran_at, train_no, run_date, success, error) VALUES (%s, %s, %s, %s, %s)",
         (_iso(ran_at), train_no, run_date.isoformat() if run_date else None, success, error),
     )
 
 
-def collect(conn: sqlite3.Connection, config: Config, source: Source, *,
+def collect(conn: db.Connection, config: Config, source: Source, *,
             run_dates: list[date] | None = None, train_nos: list[str] | None = None,
             now: datetime | None = None, lookback_days: int = 3, force: bool = False,
             raw_dir: Path | None = None) -> CollectSummary:
@@ -143,7 +143,7 @@ def collect(conn: sqlite3.Connection, config: Config, source: Source, *,
     return summary
 
 
-def health_check(conn: sqlite3.Connection, config: Config, now: datetime | None = None,
+def health_check(conn: db.Connection, config: Config, now: datetime | None = None,
                  max_age_hours: int = 26) -> list[str]:
     """The daily "did it run?" check. Returns a list of problems (empty = healthy)."""
     now = now or now_ist()
@@ -151,7 +151,7 @@ def health_check(conn: sqlite3.Connection, config: Config, now: datetime | None 
     problems = []
     for t in config.trains:
         row = conn.execute(
-            "SELECT MAX(ran_at) AS last_ok FROM collector_runs WHERE train_no = ? AND success",
+            "SELECT MAX(ran_at) AS last_ok FROM collector_runs WHERE train_no = %s AND success",
             (t.train_no,),
         ).fetchone()
         if row["last_ok"] is None:
@@ -159,7 +159,7 @@ def health_check(conn: sqlite3.Connection, config: Config, now: datetime | None 
         elif row["last_ok"] < cutoff:
             problems.append(f"{t.train_no}: last successful collection was {row['last_ok']}")
         recent_fail = conn.execute(
-            "SELECT COUNT(*) FROM collector_runs WHERE train_no = ? AND NOT success AND ran_at >= ?",
+            "SELECT COUNT(*) FROM collector_runs WHERE train_no = %s AND NOT success AND ran_at >= %s",
             (t.train_no, cutoff),
         ).fetchone()[0]
         if recent_fail:

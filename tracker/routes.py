@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +24,9 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_DELAY_LOOKUPS = 12          # per search, to protect the monthly quota
 MIN_REFRESH_SECONDS = 60        # a double-click on Refresh must not cost twice
 PLACEHOLDER_PREFIX = "Example "
+# Words in station names that don't name a city ("Raipur Jn", "Kolkatta Terminal").
+NOT_A_CITY = {"junction", "terminal", "terminus", "cantt", "cantonment", "city", "road", "east", "west",
+              "north", "south", "halt", "main", "central", "town", "nagar", "colony", "siding"}
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -35,21 +37,23 @@ class RouteError(Exception):
 
 
 class ResponseStore:
-    """RailRadar answers in the api_responses table. One short connection per call (thread-safe)."""
+    """RailRadar answers in the api_responses table. One short connection per call (thread-safe).
 
-    def __init__(self, db_path: str | Path, clock=now_ist):
-        self.db_path = Path(db_path)
+    shortcut: a new MySQL connection per call; add a pool if connection time shows up in page latency."""
+
+    def __init__(self, database: str | None = None, clock=now_ist):
+        self.database = database  # None = MYSQL_DATABASE
         self.clock = clock
         with self._conn() as conn:
             db.init_db(conn)
 
-    def _conn(self) -> sqlite3.Connection:
-        return db.connect(self.db_path)
+    def _conn(self) -> db.Connection:
+        return db.connect(self.database)
 
     def get(self, kind: str, key: str) -> dict | None:
         conn = self._conn()
         try:
-            row = conn.execute("SELECT body, fetched_at FROM api_responses WHERE kind = ? AND key = ?",
+            row = conn.execute("SELECT body, fetched_at FROM api_responses WHERE kind = %s AND `key` = %s",
                                (kind, key)).fetchone()
         finally:
             conn.close()
@@ -62,8 +66,8 @@ class ResponseStore:
         conn = self._conn()
         try:
             conn.execute(
-                """INSERT INTO api_responses (kind, key, fetched_at, body) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(kind, key) DO UPDATE SET fetched_at = excluded.fetched_at, body = excluded.body""",
+                """INSERT INTO api_responses (kind, `key`, fetched_at, body) VALUES (%s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE fetched_at = VALUES(fetched_at), body = VALUES(body)""",
                 (kind, key, fetched_at, json.dumps(body)))
             conn.commit()
         finally:
@@ -72,8 +76,10 @@ class ResponseStore:
 
 
 class RouteService:
-    def __init__(self, client_factory, store: ResponseStore, config_path: str | Path = "trains.json"):
+    def __init__(self, client_factory, store: ResponseStore, config_path: str | Path = "trains.json",
+                 spend_guard=None):
         self.client_factory = client_factory
+        self.spend_guard = spend_guard  # called before each paid call; raises RouteError to refuse it
         self.store = store
         self.config_path = Path(config_path)
         self.requests_spent = 0
@@ -100,6 +106,8 @@ class RouteService:
             age = (self.store.clock() - datetime.strptime(hit["fetched_at"], TIME_FMT)).total_seconds()
             if age < MIN_REFRESH_SECONDS:
                 raise RouteError("Refreshed less than a minute ago; showing that copy.", "TOO_SOON", 429)
+        if self.spend_guard:
+            self.spend_guard()
         try:
             resp = call(self.client_factory())
         except RailRadarError as exc:   # no network, or no API key: report it like any other API failure
@@ -144,6 +152,27 @@ class RouteService:
         active = (body.get("meta") or {}).get("activeStationCount") or len(items)
         self._stations = (self.fetched_at("stations", "all"), items, active)
         return items, active
+
+    def same_city(self, code: str, limit: int = 6) -> dict:
+        """Other stations whose name shares a city word with `code`'s ("KSR Bengaluru" -> SMVT Bengaluru,
+        Bengaluru Cantt). Only from the stored station list, so it never costs a request.
+
+        shortcut: name matching only, so differently named stations of a city (Yesvantpur for Bengaluru,
+        Howrah for Kolkata) are missed; add a small city -> codes table if that matters."""
+        if not self.fetched_at("stations", "all"):
+            return {"city": None, "stations": []}
+        items, active = self.station_list()
+        name = next((n for c, n in items if c == code), "")
+        cities = [w for w in re.split(r"[\s.\-()]+", name.lower()) if len(w) >= 4 and w not in NOT_A_CITY]
+        if not cities:
+            return {"city": None, "stations": []}
+        out = []
+        for c, n in items[:active]:   # active stations only, not goods sidings
+            if c != code and any(city in re.split(r"[\s.\-()]+", n.lower()) for city in cities):
+                out.append({"code": c, "name": n})
+                if len(out) >= limit:
+                    break
+        return {"city": cities[0].title(), "stations": out}
 
     def suggest_stations(self, q: str, limit: int = 8) -> dict:
         """Best matches for a partial code or name. Order: exact code, code prefix, name prefix,
@@ -246,6 +275,8 @@ class RouteService:
             "requestsSpent": self.requests_spent - spent_before,
             "quota": self.last_quota,
             "maxLookups": MAX_DELAY_LOOKUPS,
+            # no direct trains: offer other stations of the same cities (free, from the stored list)
+            "alternatives": {"from": self.same_city(frm), "to": self.same_city(to)} if not trains else None,
         }
 
     def average_at(self, train_no: str, frm: str, to: str) -> dict:

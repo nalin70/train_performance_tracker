@@ -40,19 +40,25 @@ class Response:
         return {k: v for k, v in self.headers.items() if k.lower().startswith("x-ratelimit")}
 
 
-def load_api_key(env_file: str | Path = ".env") -> str:
-    key = os.environ.get(ENV_VAR, "").strip()
-    if not key:
+def env_value(name: str, env_file: str | Path = ".env") -> str:
+    """A setting from the environment, else from the `.env` file; "" if unset or empty."""
+    value = os.environ.get(name, "").strip()
+    if not value:
         path = Path(env_file)
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if line.startswith("#") or "=" not in line:
                     continue
-                name, _, value = line.partition("=")
-                if name.strip() == ENV_VAR:
-                    key = value.strip().strip('"').strip("'")
+                key, _, val = line.partition("=")
+                if key.strip() == name:
+                    value = val.strip().strip('"').strip("'")
                     break
+    return value
+
+
+def load_api_key(env_file: str | Path = ".env") -> str:
+    key = env_value(ENV_VAR, env_file)
     if not key:
         raise RailRadarError(f"No API key: set {ENV_VAR} in the environment or in .env")
     return key

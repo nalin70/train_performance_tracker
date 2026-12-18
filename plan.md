@@ -6,14 +6,14 @@ The product requirements live in [prd.md](prd.md); this file is how we get there
 **This is a living document.** Whenever we learn something new (an API behaviour, a decision,
 a bug, a finished step), update the relevant section here and the date below.
 
-Last updated: 2026-12-15.
+Last updated: 2026-12-17.
 
 ---
 
 ## 1. Where we are
 
 **Built (on `main`):**
-- SQLite database: trains, key stations, observations, collector runs (every attempt, success or failure)
+- MySQL database: trains, key stations, observations, collector runs (every attempt, success or failure)
 - Collector that only fetches finished runs, skips complete ones, logs every attempt
 - Stats: on-time %, median, 90th percentile, worst, cancellations, delay buckets, monthly, weekday/weekend, 30/90-day windows, "9 out of 10 days…" line
 - Static site generator: overview ranking + one page per train
@@ -24,7 +24,6 @@ Last updated: 2026-12-15.
 
 **Not done yet:**
 - No real data collected. The RailRadar collector (the `live` source) isn't written.
-- `trains.json` still has 3 placeholder trains.
 - No scheduling, no hosting, no backup.
 - README is out of date (missing `serve`, `probe`, `.env`).
 
@@ -36,7 +35,7 @@ Last updated: 2026-12-15.
 |---|---|---|
 | Data source | **RailRadar API** (free plan) | No official Indian Railways API exists. RailRadar covers any train, gives finished runs up to 30 days back. |
 | Language / deps | Python, **standard library only** | Nothing to install; pandas wasn't available. |
-| Storage | SQLite file (`data/tracker.db`) | API only keeps 30 days; history must be ours. |
+| Storage | MySQL (was SQLite until 2026-12-18, §3i) | API only keeps 30 days; history must be ours. |
 | Frontend | Static HTML + Chart.js (CDN) | Free hosting, visitors never touch the API. |
 | Percentile method | Nearest-rank | Conservative for "arrives by…" promises. |
 | On-time | Within 15 min; cancellations count as **not** on time | Plan rule: never flatter the train. |
@@ -56,9 +55,24 @@ Last updated: 2026-12-15.
 - **Free plan:** 500 requests / month, 30 / minute. **Failed calls count too** (a 502 cost us one). Quota headers: `X-RateLimit-Remaining-Month`, `X-RateLimit-Remaining-Min`.
 - **Confirmed from a real response (12919, 2026-12-14):** every halt has `scheduledArrival`, `actualArrival`, `delayArrival`, `scheduledDeparture`, `actualDeparture`, `delayDeparture`, `status`, `provenance`, `platform`. (The docs don't show the arrival fields, but they exist.)
 - **Still unknown:**
-  - What `provenance` values mean (`observed` vs predicted?).
-  - What a cancelled / diverted / short-terminated run looks like in `exceptions`.
-  - Whether a completed run from yesterday has actuals at every key station.
+  - Whether a destination arrival later than `lastUpdatedAt` is a forecast or a late correction (see the probe below).
+  - Any `provenance` value other than `observed` (none seen yet).
+  - What a cancelled / diverted / short-terminated run looks like in `exceptions` (`[]` on both normal runs).
+- **Probe of two finished runs (2026-12-17, raw files in `data/probe/`):** 11701 of 2026-12-16 (9 halts) and
+  12853 of 2026-12-15 (29 halts). Both `status: completed`.
+  - Actual times are present at every halt, including all our key stations. The origin has only a departure, the
+    destination only an arrival. Times carry `+05:30`; scheduled times come as full datetimes too.
+  - Every halt says `provenance: observed`, **but that can't be trusted alone**: in both runs the destination
+    arrival is later than the response's own `lastUpdatedAt`.
+
+    | Run | `lastUpdatedAt` | Destination arrival | Reported delay |
+    |---|---|---|---|
+    | 11701, 2026-12-16 | 00:47:35 | JBP 00:52:00 | 127 min |
+    | 12853, 2026-12-15 | 14:28:00 | BPL 15:26:52 | 297 min |
+
+  - Also doubtful: 11701 shows DURG at exactly the scheduled times (0 min late), then 92 min late at the next halt,
+    30 km on. Could be real, or the timetable filled in.
+  - `isLive: true` even on finished runs, so use `status`, not `isLive`, to tell if a run is over.
 - **Other endpoints (confirmed 2026-12-15 with real responses, saved in `data/probe/`):**
   - `/v1/trains/between/{from}/{to}` → `data.trains[]`: `train{number,name,type,runDays}`, `from{code,departure,day}`, `to{code,arrival,day}`, `duration` (min), `distance`, `totalHaltsBetween`. Direct trains only.
   - `/v1/trains/{no}/delay` → `summary{averageArrivalDelayMinutes, averageDepartureDelayMinutes, punctualityPercentage, maxDelayStation}` + `route[]` per halt with `arrivalDelayMinutes`, `departureDelayMinutes`. **Averages only, period not stated.**
@@ -66,6 +80,7 @@ Last updated: 2026-12-15.
   - **Day numbers start at 1** (1 = the day the train leaves its origin). Our config uses 0, so `day = arrivalDay - 1`.
 - **Terms:** may show data on our own site; no reselling, bulk redistribution, or competing data service. Storage isn't addressed: fine for personal use, **ask them before going public**. RailRadar isn't affiliated with Indian Railways and says data can be wrong.
 - **Quota used so far:** 492 of 500 left on 2026-12-15. Two requests between 2026-12-14 and 2026-12-15 aren't accounted for by our calls (maybe a manual search, or the 502 counted twice).
+- **Quota on 2026-12-17 after the two probes:** 481 left.
 - **Budget:** 10 trains × 1 call/day ≈ 300/month. Backfilling 30 days costs ~30 calls per daily train, so start with 2–3 trains.
 
 ---
@@ -140,7 +155,7 @@ RailRadar figures: 12853 is worst at Narmadapuram (avg 2h 3m late); 11701 worst 
 
 ## 3c. Stored RailRadar data ✅ built 2026-12-15
 
-- Table `api_responses (kind, key, fetched_at, body)` in `data/tracker.db`. Kinds: `schedule`, `delay`,
+- Table `api_responses (kind, key, fetched_at, body)` in the database. Kinds: `schedule`, `delay`,
   `between` (key `DURG>JBP`), `live` (key `12853|2026-12-14` or `12853|current`).
 - **Never expires.** Every page reads the stored copy and shows "fetched <date> (IST)".
 - **Refresh only on request:** profile "Refresh train data", "Refresh current run", route "Refresh list",
@@ -223,17 +238,57 @@ Left for later (nice to have): `fetched_at()` reads the whole stored body (about
 the on-time colour threshold is hard-coded to 15 instead of using `on_time_minutes`; page views re-sync
 `trains.json` into the database.
 
+## 3h. Server moved to FastAPI + uvicorn ✅ 2026-12-18
+
+Decided to host the server publicly (not just a static site), so `http.server` was replaced.
+- `tracker/server.py`: `make_app()` (FastAPI) replaces `make_handler()`. Same routes, same pages; endpoints
+  are sync so RouteService runs in the thread pool as before. The generated `site/` is mounted at `/`.
+- Host check is now `TrustedHostMiddleware` (127.0.0.1, localhost + `TRACKER_ALLOWED_HOSTS`); wrong Host → 400.
+  `[::1]` was dropped from the allowed list.
+- Quota protection: `SpendGuard` runs before every paid RailRadar call (`RouteService(spend_guard=...)`):
+  per-IP hourly limit and a global daily limit. Counts are in memory → run one uvicorn worker.
+- `/api/track` needs `X-Admin-Token` when `TRACKER_ADMIN_TOKEN` is set; `serve` refuses a non-local `--host`
+  without it. `common.js` sends `localStorage.adminToken` if present.
+- `/api/refresh` (2 requests) stays public, limited by SpendGuard.
+- Still to do for hosting: pick the host (VPS / Railway / Fly with a volume), HTTPS proxy, daily
+  `collect` cron, DB backup. Open: real RailRadar monthly quota → tune `TRACKER_DAILY_LIMIT` (default 300).
+
+## 3i. MySQL only ✅ 2026-12-18 (MySQL 8.0.46)
+
+- SQLite removed from the code. `db.connect(database=None)` opens MySQL via PyMySQL with `MYSQL_*` from
+  `.env`; `--db NAME` picks another database (e.g. `tracker_demo`), default `MYSQL_DATABASE`.
+- `db.Connection` wraps PyMySQL: rows read by position or name, `with conn:` commits and closes.
+  SQL uses `%s` placeholders and `ON DUPLICATE KEY UPDATE x = VALUES(x)` upserts.
+- Schema: dates stay ISO strings (VARCHAR), `utf8mb4_bin` collation (case-sensitive),
+  `api_responses.key` backtick-quoted (reserved word), body LONGTEXT (station list ~330 KB).
+- The 9 stored RailRadar answers were copied from `data/tracker.db` to MySQL, then the file was deleted.
+- Tests use `MYSQL_TEST_DATABASE` (`tracker_test` created on the server) and wipe it; they refuse if it
+  equals `MYSQL_DATABASE` and are skipped when it's empty.
+- `ResponseStore` opens one connection per call; pool it if MySQL latency shows.
+- Watch: `VALUES()` in upserts is deprecated since MySQL 8.0.20 (still works, also on MariaDB).
+
+## 3j. "No direct trains" helps you retry ✅ 2026-12-18
+
+- Route search has no date: `/v1/trains/between` is timetable-only, and running days come per train.
+- Found: Durg → KSR Bengaluru (SBC) and Durg → Kolkatta Terminal (KOAA) return 0 from RailRadar; trains
+  likely use other city stations (YPR, SMVB, BNC; HWH, SHM). Not yet confirmed with a search.
+- Empty results now say "no direct trains between <A> and <B>", explain why, offer other stations in the
+  same city (`RouteService.same_city`, name match on the stored list, 0 requests) and a Refresh button.
+- Limit: name matching misses differently named stations (Yesvantpur, Howrah). Fix with a small city table if needed.
+
 ---
 
 ## 4. Things to keep in mind (rules)
 
 1. **Never record a predicted time as actual.** Only store a station's actual time when `provenance` says it was observed.
+   `observed` alone isn't enough: a time later than the response's `lastUpdatedAt` is unconfirmed (§3).
 2. **A gap is "no data", never "on time".** Every collector attempt is logged.
 3. **Never show only an average.** Always the distribution.
 4. **Always show the sample size** ("data from N runs since <date>").
 5. **Never mix demo and real data.** Delete `data/` before real collection (already done).
 6. **Never commit `.env`** or put the key in code, logs, or the browser.
-7. **Keep the local server on 127.0.0.1** so nobody else can spend the quota.
+7. **Keep the local server on 127.0.0.1** so nobody else can spend the quota. When hosted: set
+   `TRACKER_ALLOWED_HOSTS`, `TRACKER_ADMIN_TOKEN` and the spend limits (README "Hosting the server").
 8. **Publish computed stats, not raw API dumps** (RailRadar terms).
 9. **Save raw responses** so we can re-parse without spending quota.
 10. **Collect the day after**, not live: wait until the run has finished.
@@ -243,8 +298,8 @@ the on-time colour threshold is hard-coded to 15 instead of using `on_time_minut
 ## 5. Known problems (from the 2026-12-15 review)
 
 ### Data correctness (fix with the collector)
-- [ ] **Predicted vs actual:** check `provenance` before saving an actual time.
-- [ ] **Time zones:** config times and the collector's clock are naive; RailRadar sends `+05:30`. Breaks on a UTC machine (cloud runner). Normalize everything to IST.
+- [ ] **Predicted vs actual:** check `provenance` before saving an actual time, and decide how to treat times later than `lastUpdatedAt` (§3).
+- [ ] **Time zones:** the clock is fixed (`now_ist()`, §3g). Left: convert RailRadar's `+05:30` times to naive IST when parsing.
 - [ ] **Timetable drift:** scheduled times are hand-typed in `trains.json`. Store the scheduled time from each API response instead; use the config only to decide when to collect.
 - [ ] **Diverted runs vanish** from stats (no delay, not counted as cancelled).
 - [ ] **Origin uses departure, others use arrival**, but tables don't say so.
@@ -265,7 +320,7 @@ the on-time colour threshold is hard-coded to 15 instead of using `on_time_minut
 - [ ] **Stale data warning** when collection stops.
 - [ ] **Feedback link** on the site (success metric depends on rider feedback).
 - [ ] Chart.js comes from a CDN with no fallback.
-- [ ] "Live train search" link 404s on a static host.
+- [x] ~~"Live train search" link 404s on a static host~~ → static pages no longer link to it (2026-12-16, §3g).
 - [ ] **Week 1 research skipped:** check what RailYatri, trainspnrstatus and RailRadar's `/delay` already show for our trains. Our edge has to be distributions + buffers.
 
 ### Local server
@@ -288,12 +343,14 @@ the on-time colour threshold is hard-coded to 15 instead of using `on_time_minut
 1. **Pick the real trains** (2–3 to start) and the key stations on each. Put them in `trains.json`.
    ✅ Done 2026-12-15: route Durg → Jabalpur; tracking **11701** and **12853** (both, via route search).
 2. **Probe them**: one finished run each, and a cancelled/diverted one if possible, to learn `provenance` and `exceptions`.
+   Partly done 2026-12-17: one finished run each (§3). Left: a cancelled/diverted run, and checking the two destination
+   arrivals and the 11701 DURG time against another source (e.g. NTES).
 3. **Write the RailRadar source**: provenance check, IST time zones, scheduled times from the API, exceptions → cancelled/partial/diverted, raw responses saved, quota-aware.
 4. **Backfill the last 30 days** and sanity-check the numbers against what we know about these trains.
 5. **Move collection to GitHub Actions** with the key as a secret and a backup of the database.
 6. **Week 1 research**: compare with RailYatri / RailRadar `/delay`; write down our edge.
 7. **Route search phase B** (station-pair pages from our data) **+ mobile layout.**
-8. **Host the site** (GitHub Pages / Netlify) and **show it to 5–10 riders**.
+8. **Host the server** (FastAPI app, §3h; needs a host with a disk) and **show it to 5–10 riders**.
 9. **Decide** after ~6 weeks: kill, keep as a hobby, or expand (PRD §11).
 
 ---
@@ -301,7 +358,8 @@ the on-time colour threshold is hard-coded to 15 instead of using `on_time_minut
 ## 7. Commands
 
 ```sh
-python -m tracker serve                      # local site + live search at http://127.0.0.1:8000
+pip install -r requirements.txt              # FastAPI + uvicorn for serve
+python -m tracker serve                      # site + live search at http://127.0.0.1:8000
 python -m tracker probe <train> [--date YYYY-MM-DD] [--schedule]   # 1 request; saves raw JSON to data/probe/
 python -m tracker collect                    # live source (not written yet → exits with an error)
 python -m tracker import-csv trips.csv       # hand-logged trips
@@ -310,5 +368,5 @@ python -m tracker build                      # stats + static site in site/
 python -m unittest discover -s tests -t .    # tests
 ```
 
-Demo data (testing only, separate database): `python -m tracker --db data/demo.db demo`, then
-`python -m tracker --db data/demo.db build`.
+Demo data (testing only, separate MySQL database, create it first): `python -m tracker --db tracker_demo demo`,
+then `python -m tracker --db tracker_demo build`.

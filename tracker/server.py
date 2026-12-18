@@ -1,18 +1,33 @@
-"""Local web server: the generated site, plus a live train search backed by RailRadar.
+"""Web server (FastAPI + uvicorn): the generated site, plus a live train search backed by RailRadar.
 
-The API key stays on this machine: the browser talks only to this server, which adds the
-key when it calls RailRadar. The server binds to 127.0.0.1 by default so nobody else on
-the network can spend the quota. RailRadar answers are stored in the database (routes.py)
-and only fetched again when the user presses a Refresh button.
+The API key stays on the server: the browser talks only to this app, which adds the key when it
+calls RailRadar. RailRadar answers are stored in the database (routes.py) and only fetched again
+when someone presses a Refresh button. When hosted publicly, three things protect the quota:
+the X-Tracker header (other websites can't call the API), a per-IP hourly limit and a global
+daily limit on paid RailRadar calls (SpendGuard). Tracking a train needs TRACKER_ADMIN_TOKEN.
+
+Settings (environment): TRACKER_ALLOWED_HOSTS (comma-separated domains), TRACKER_ADMIN_TOKEN,
+TRACKER_IP_HOURLY_LIMIT (default 30), TRACKER_DAILY_LIMIT (default 300),
+TRACKER_FORWARDED_IPS (proxy IPs whose X-Forwarded-For is trusted, default 127.0.0.1).
 """
 
 from __future__ import annotations
 
+import contextvars
+import hmac
 import json
+import os
 import re
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import threading
+import time
+from collections import defaultdict, deque
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .railradar_api import RailRadarClient, RailRadarError
 from .profile import render_profile
@@ -20,9 +35,8 @@ from .routes import MAX_DELAY_LOOKUPS, ResponseStore, RouteError, RouteService
 from .site import STATIC_DIR, css, overview_section, page
 
 TRAIN_RE = re.compile(r"^[0-9A-Za-z]{1,10}$")
-# /train/12853 and /train/12853.html (the static page's address) both show the full profile locally.
-PROFILE_RE = re.compile(r"^/train/([0-9A-Za-z]{1,10})(?:\.html)?$")
-LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+LOCAL_HOSTS = ("127.0.0.1", "localhost")
+client_ip: contextvars.ContextVar[str] = contextvars.ContextVar("client_ip", default="?")
 
 
 
@@ -105,129 +119,186 @@ STATIC_FILES = {"common.js", "stations.js", "route.js", "live.js", "profile.js",
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 
 
-def make_handler(site_dir: Path, routes: RouteService | None = None, on_tracked=None,
-                 profile_data=None, home_data=None):
-    class Handler(SimpleHTTPRequestHandler):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, directory=str(site_dir), **kwargs)
 
-        def do_GET(self):
-            if not self._local_host():
-                return self._send(403, "text/plain; charset=utf-8", b"Open this server as http://127.0.0.1")
-            url = urlparse(self.path)
-            if url.path == "/styleguide":
-                return self._send(200, "text/html; charset=utf-8",
-                                  page("Style guide", STYLEGUIDE_BODY, root="/").encode("utf-8"))
-            if url.path in ("/search", "/search.html"):
-                return self._send(200, "text/html; charset=utf-8",
-                                  page("Live train status", SEARCH_BODY, root="/", active="live").encode("utf-8"))
-            if url.path in ("/", "/index.html", "/route", "/route.html"):
-                # Home: route search on top, tracked trains below.
-                tracked = ""
-                if home_data:
-                    try:
-                        tracked = overview_section(home_data())
-                    except Exception as exc:  # the search must work even if stats fail
-                        tracked = f'<p class="muted">Tracked trains unavailable: {exc}</p>'
-                body = ROUTE_BODY + '<div style="margin-top:40px"></div>' + tracked
-                return self._send(200, "text/html; charset=utf-8",
-                                  page("Train Punctuality", body, root="/", active="home").encode("utf-8"))
-            m = PROFILE_RE.match(url.path)
-            if m and routes:
-                if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
-                    return self._send(403, "text/plain; charset=utf-8", b"Open train profiles from this site.")
-                measured, key_stations = profile_data(m.group(1)) if profile_data else (None, set())
-                status, html = render_profile(m.group(1), routes, measured, key_stations)
-                return self._send(status, "text/html; charset=utf-8", html.encode("utf-8"))
-            if url.path.startswith("/api/") and not self._from_our_page():
-                return self._json(403, {"ok": False, "error": "Missing X-Tracker header."})
-            q = parse_qs(url.query)
-            arg = lambda k: (q.get(k) or [""])[0]
-            if url.path == "/api/live" and routes:
-                return self._routes(lambda: routes.live(arg("train").strip(), arg("date").strip() or None,
-                                                        refresh=arg("refresh") == "1"))
-            if url.path == "/api/route" and routes:
-                return self._routes(lambda: routes.search(arg("from"), arg("to"), refresh=arg("refresh") == "1"))
-            if url.path == "/api/stations" and routes:
-                return self._routes(lambda: routes.suggest_stations(arg("q")))
-            if url.path == "/api/average" and routes:
-                return self._routes(lambda: routes.average_at(arg("train"), arg("from").upper(), arg("to").upper()))
-            if url.path == "/style.css":   # always the current stylesheet, not the copy in site/
-                return self._send(200, "text/css; charset=utf-8", css().encode("utf-8"))
-            if url.path.startswith("/static/"):
-                name = url.path[len("/static/"):]
-                if name in STATIC_FILES:
-                    return self._send(200, STATIC_TYPES[Path(name).suffix],
-                                      (STATIC_DIR / name).read_bytes())
-                return self._send(404, "text/plain; charset=utf-8", b"Not found")
-            return super().do_GET()
+class SpendGuard:
+    """Called before every paid RailRadar call; refuses once an IP or the whole site is over its limit.
 
-        def do_POST(self):
-            url = urlparse(self.path)
-            if not self._local_host() or not self._from_our_page():
-                return self._json(403, {"ok": False, "error": "Missing X-Tracker header."})
+    shortcut: counts live in memory for one process, so a restart resets them and several uvicorn
+    workers would each get the full limit; move them to the database if you run more than one worker."""
+
+    def __init__(self, per_ip_hour: int, per_day: int, clock=time.time):
+        self.per_ip_hour, self.per_day, self.clock = per_ip_hour, per_day, clock
+        self._ip: dict[str, deque] = defaultdict(deque)
+        self._day, self._day_count = None, 0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> None:
+        now = self.clock()
+        ip = client_ip.get()
+        with self._lock:
+            day = int(now // 86400)  # UTC day
+            if day != self._day:
+                self._day, self._day_count = day, 0
+            if self._day_count >= self.per_day:
+                raise RouteError("The site's daily RailRadar limit is used up; stored data still works. Try tomorrow.",
+                                 "DAILY_LIMIT", 429)
+            hits = self._ip[ip]
+            while hits and now - hits[0] > 3600:
+                hits.popleft()
+            if len(hits) >= self.per_ip_hour:
+                raise RouteError("You've made too many new lookups this hour; stored data still works.",
+                                 "IP_LIMIT", 429)
+            hits.append(now)
+            self._day_count += 1
+
+
+def make_app(site_dir: Path, routes: RouteService | None = None, on_tracked=None, profile_data=None,
+             home_data=None, allowed_hosts=LOCAL_HOSTS, admin_token: str | None = None) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    def html(body: str, status: int = 200) -> Response:
+        return Response(body, status, media_type="text/html; charset=utf-8")
+
+    def text(body: str, status: int) -> Response:
+        return Response(body, status, media_type="text/plain; charset=utf-8")
+
+    def run(call) -> dict:
+        try:
+            return call()
+        except RouteError as exc:
+            return {"ok": False, "error": str(exc), "error_code": exc.code, "quota": routes.last_quota if routes else {}}
+        except RailRadarError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        # Browsers only send a custom header cross-site after a CORS preflight, which we never
+        # approve, so other websites can't make this server spend API quota.
+        if (request.url.path.startswith("/api/") or request.method == "POST") \
+                and request.headers.get("X-Tracker") != "1":
+            return JSONResponse({"ok": False, "error": "Missing X-Tracker header."}, 403)
+        client_ip.set(request.client.host if request.client else "?")  # copied into the worker thread
+        response = await call_next(request)
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    # DNS rebinding: a hostile domain pointed at this server still carries its own name in Host.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+
+    @app.get("/styleguide")
+    def styleguide():
+        return html(page("Style guide", STYLEGUIDE_BODY, root="/"))
+
+    @app.get("/search")
+    @app.get("/search.html")
+    def search_page():
+        return html(page("Live train status", SEARCH_BODY, root="/", active="live"))
+
+    @app.get("/")
+    @app.get("/index.html")
+    @app.get("/route")
+    @app.get("/route.html")
+    def home():
+        tracked = ""
+        if home_data:
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 10_000)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except ValueError:
-                return self._json(400, {"ok": False, "error": "Bad JSON."})
-            if url.path == "/api/refresh" and routes:
-                return self._routes(lambda: routes.refresh_train(str(body.get("train", ""))))
-            if url.path == "/api/track" and routes:
-                result = self._routes(lambda: routes.track(str(body.get("train", "")), str(body.get("from", "")),
-                                                           str(body.get("to", ""))), send=False)
-                if result.get("ok") and on_tracked:
-                    try:
-                        on_tracked()
-                    except Exception as exc:  # the train is tracked even if the rebuild fails
-                        result["rebuildError"] = str(exc)
-                return self._json(200, result)
-            return self._json(404, {"ok": False, "error": "Not found."})
+                tracked = overview_section(home_data())
+            except Exception as exc:  # the search must work even if stats fail
+                tracked = f'<p class="muted">Tracked trains unavailable: {exc}</p>'
+        body = ROUTE_BODY + '<div style="margin-top:40px"></div>' + tracked
+        return html(page("Train Punctuality", body, root="/", active="home"))
 
-        def _local_host(self) -> bool:
-            # DNS rebinding: a hostile site can make its own domain point at 127.0.0.1 and then call
-            # us as "same origin" (with X-Tracker). Its requests still carry its own name in Host.
-            host = (self.headers.get("Host") or "").lower()
-            name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
-            return name in LOCAL_HOSTS
+    # /train/12853 and /train/12853.html (the static page's address) both show the full profile.
+    @app.get("/train/{name}")
+    def profile(name: str, request: Request):
+        train = name.removesuffix(".html")
+        if not routes or not TRAIN_RE.match(train):
+            return text("Not found", 404)
+        if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return text("Open train profiles from this site.", 403)
+        measured, key_stations = profile_data(train) if profile_data else (None, set())
+        status, body = render_profile(train, routes, measured, key_stations)
+        return html(body, status)
 
-        def _from_our_page(self) -> bool:
-            # Browsers only send a custom header cross-site after a CORS preflight, which we never
-            # approve, so other websites can't make this server spend API quota.
-            return self.headers.get("X-Tracker") == "1"
+    @app.get("/api/live")
+    def live(train: str = "", date: str = "", refresh: str = ""):
+        return run(lambda: routes.live(train.strip(), date.strip() or None, refresh=refresh == "1"))
 
-        def _routes(self, call, send=True):
-            try:
-                result = call()
-            except RouteError as exc:
-                result = {"ok": False, "error": str(exc), "error_code": exc.code, "quota": routes.last_quota if routes else {}}
-            except RailRadarError as exc:
-                result = {"ok": False, "error": str(exc)}
-            return self._json(200, result) if send else result
+    @app.get("/api/route")
+    def route(frm: str = Query("", alias="from"), to: str = "", refresh: str = ""):
+        return run(lambda: routes.search(frm, to, refresh=refresh == "1"))
 
+    @app.get("/api/stations")
+    def stations(q: str = ""):
+        return run(lambda: routes.suggest_stations(q))
 
-        def _json(self, status, obj):
-            self._send(status, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
+    @app.get("/api/average")
+    def average(train: str = "", frm: str = Query("", alias="from"), to: str = ""):
+        return run(lambda: routes.average_at(train, frm.upper(), to.upper()))
 
-        def _send(self, status, ctype, body: bytes):
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+    async def json_body(request: Request) -> dict:
+        raw = await request.body()
+        if len(raw) > 10_000:
+            raise ValueError
+        body = json.loads(raw or b"{}")
+        if not isinstance(body, dict):
+            raise ValueError
+        return body
 
-        def log_message(self, fmt, *args):  # quieter log, and never includes the API key
-            print(f"{self.address_string()} {fmt % args}")
+    @app.post("/api/refresh")
+    async def refresh(request: Request):
+        try:
+            body = await json_body(request)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Bad JSON."}, 400)
+        return await run_in_threadpool(run, lambda: routes.refresh_train(str(body.get("train", ""))))
 
-    return Handler
+    @app.post("/api/track")
+    async def track(request: Request):
+        if admin_token and not hmac.compare_digest(request.headers.get("X-Admin-Token", ""), admin_token):
+            return JSONResponse({"ok": False, "error": "Only the site owner can track trains."}, 403)
+        try:
+            body = await json_body(request)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Bad JSON."}, 400)
+
+        def do_track():
+            result = run(lambda: routes.track(str(body.get("train", "")), str(body.get("from", "")),
+                                              str(body.get("to", ""))))
+            if result.get("ok") and on_tracked:
+                try:
+                    on_tracked()
+                except Exception as exc:  # the train is tracked even if the rebuild fails
+                    result["rebuildError"] = str(exc)
+            return result
+        return await run_in_threadpool(do_track)
+
+    @app.get("/style.css")  # always the current stylesheet, not the copy in site/
+    def style():
+        return Response(css(), media_type="text/css; charset=utf-8")
+
+    @app.get("/static/{name}")
+    def static(name: str):
+        if name not in STATIC_FILES:  # only whitelisted files
+            return text("Not found", 404)
+        return Response((STATIC_DIR / name).read_bytes(), media_type=STATIC_TYPES[Path(name).suffix])
+
+    app.mount("/", StaticFiles(directory=site_dir, html=True), name="site")  # the generated static site
+    return app
 
 
 def serve(site_dir: str | Path = "site", host: str = "127.0.0.1", port: int = 8000,
-          config_path: str | Path = "trains.json", db_path: str | Path = "data/tracker.db",
+          config_path: str | Path = "trains.json", database: str | None = None,
           on_tracked=None, profile_data=None, home_data=None) -> None:
+    import uvicorn
+
     site_dir = Path(site_dir)
     site_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.get
+    admin_token = env("TRACKER_ADMIN_TOKEN", "").strip() or None
+    extra_hosts = [h.strip().lower() for h in env("TRACKER_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    if host not in LOCAL_HOSTS and not admin_token:
+        raise SystemExit(f"Refusing to listen on {host} without TRACKER_ADMIN_TOKEN: anyone could edit the tracked trains.")
     client = {}
 
     def client_factory():
@@ -235,11 +306,10 @@ def serve(site_dir: str | Path = "site", host: str = "127.0.0.1", port: int = 80
             client["c"] = RailRadarClient()  # reads the key on first search, so a missing key is reported then
         return client["c"]
 
-    store = ResponseStore(db_path)
-    routes = RouteService(client_factory, store, config_path)
-    httpd = ThreadingHTTPServer((host, port), make_handler(site_dir, routes, on_tracked, profile_data, home_data))
+    guard = SpendGuard(int(env("TRACKER_IP_HOURLY_LIMIT", "30")), int(env("TRACKER_DAILY_LIMIT", "300")))
+    routes = RouteService(client_factory, ResponseStore(database), config_path, spend_guard=guard)
+    app = make_app(site_dir, routes, on_tracked, profile_data, home_data,
+                   allowed_hosts=[*LOCAL_HOSTS, *extra_hosts], admin_token=admin_token)
     print(f"Serving on http://{host}:{port}/  (home = route search + tracked trains)")
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    uvicorn.run(app, host=host, port=port, proxy_headers=True,
+                forwarded_allow_ips=env("TRACKER_FORWARDED_IPS", "127.0.0.1"))

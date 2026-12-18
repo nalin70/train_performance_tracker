@@ -16,9 +16,12 @@
   const cost = n => '<span class="cost">' + n + ' req</span>';
   const alert = (kind, html) => '<div class="alert' + (kind ? ' alert-' + kind : '') + '">' + html + '</div>';
 
-  // All API calls carry X-Tracker so other websites can't spend the quota.
+  // All API calls carry X-Tracker so other websites can't spend the quota. On a hosted site the owner
+  // runs localStorage.adminToken = '...' once in the browser console so Track works for them.
   async function api(url, opts = {}) {
-    const res = await fetch(url, { ...opts, headers: { 'X-Tracker': '1', ...(opts.headers || {}) } });
+    const admin = localStorage.getItem('adminToken');
+    const headers = { 'X-Tracker': '1', ...(admin ? { 'X-Admin-Token': admin } : {}), ...(opts.headers || {}) };
+    const res = await fetch(url, { ...opts, headers });
     return res.json();
   }
   const post = (url, body) => api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

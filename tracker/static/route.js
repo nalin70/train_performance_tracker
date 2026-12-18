@@ -49,7 +49,23 @@
     const r = state, out = $('#out');
     if (!r.ok) { out.innerHTML = alert('error', '<b>' + esc(r.error_code || 'Error') + '</b> ' + esc(r.error)); return; }
     if (!r.trains.length) {
-      out.innerHTML = '<div class="card empty"><h3>No direct trains</h3><p class="small">RailRadar lists no direct trains between these stations.</p></div>';
+      const name = s => esc(s.name || s.code);
+      const alts = (side, label) => {
+        const a = (r.alternatives || {})[side];
+        if (!a || !a.stations.length) return '';
+        return '<p class="small" style="margin-top:12px">' + label + ' ' + esc(a.city) + ':</p><div class="form-row">'
+          + a.stations.map(s => '<button class="btn btn-ghost btn-sm" data-alt="' + side + '" data-code="' + esc(s.code)
+            + '" data-name="' + esc(s.name) + '">' + esc(s.name) + ' <span class="faint">' + esc(s.code) + '</span></button>').join('')
+          + '</div>';
+      };
+      const hints = alts('to', 'Try another station in') + alts('from', 'Or leave from another station in');
+      out.innerHTML = '<div class="card empty"><h3>No direct trains between ' + name(r.from) + ' and ' + name(r.to) + '</h3>'
+        + '<p class="small">RailRadar only lists trains that stop at both of these exact stations. A city often has several big'
+        + ' stations, and trains may use a different one.</p>' + hints
+        + (hints ? '<p class="faint small" style="margin-top:8px">A new search costs ' + cost(1) + ' plus 1 per train found.</p>' : '')
+        + '</div><div class="toolbar"><span>' + (r.requestsSpent ? r.requestsSpent + ' request(s) used' : 'From stored data (0 requests)')
+        + ' · list fetched ' + esc(when(r.fetchedAt)) + ' IST</span>'
+        + '<button class="btn btn-secondary btn-sm" id="refreshlist">Refresh list ' + cost(1) + '</button></div>';
       return;
     }
     const left = quotaLeft(r.quota);
@@ -95,6 +111,10 @@
     const btn = e.target.closest('button');
     if (!btn) return;
     if (btn.id === 'refreshlist') return search(true, btn);
+    if (btn.dataset.alt) {   // try a nearby station from the "no direct trains" card
+      setStation($(btn.dataset.alt === 'to' ? '#to' : '#from'), btn.dataset.code, btn.dataset.name);
+      return search(false, btn);
+    }
     if (btn.dataset.load) {
       const t = state.trains[+btn.dataset.load];
       await busy(btn, async () => {

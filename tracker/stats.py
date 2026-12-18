@@ -10,11 +10,11 @@ Rules:
 from __future__ import annotations
 
 import math
-import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from . import db
 from .config import Config, Train, now_ist
 
 BUCKETS = [
@@ -87,9 +87,9 @@ def summarize(obs: list[Obs], config: Config) -> dict:
     }
 
 
-def load_obs(conn: sqlite3.Connection, train_no: str) -> list[Obs]:
+def load_obs(conn: db.Connection, train_no: str) -> list[Obs]:
     rows = conn.execute(
-        "SELECT run_date, station_code, delay_minutes, status FROM observations WHERE train_no = ?",
+        "SELECT run_date, station_code, delay_minutes, status FROM observations WHERE train_no = %s",
         (train_no,),
     ).fetchall()
     return [Obs(date.fromisoformat(r["run_date"]), r["station_code"], r["delay_minutes"], r["status"])
@@ -109,11 +109,11 @@ def day_status(day_obs: list[Obs]) -> str:
     return "ran"
 
 
-def coverage(conn: sqlite3.Connection, train: Train, obs_by_day: dict[date, list[Obs]],
+def coverage(conn: db.Connection, train: Train, obs_by_day: dict[date, list[Obs]],
              today: date) -> dict:
     """Which expected run days have data, and which are gaps (and why)."""
     first = conn.execute(
-        "SELECT MIN(run_date) FROM collector_runs WHERE train_no = ? AND run_date IS NOT NULL",
+        "SELECT MIN(run_date) FROM collector_runs WHERE train_no = %s AND run_date IS NOT NULL",
         (train.train_no,),
     ).fetchone()[0]
     first_obs = min(obs_by_day) if obs_by_day else None
@@ -125,7 +125,7 @@ def coverage(conn: sqlite3.Connection, train: Train, obs_by_day: dict[date, list
     end = max([today] + list(obs_by_day))
     failed_days = {
         date.fromisoformat(r[0]) for r in conn.execute(
-            """SELECT run_date FROM collector_runs WHERE train_no = ? AND run_date IS NOT NULL
+            """SELECT run_date FROM collector_runs WHERE train_no = %s AND run_date IS NOT NULL
                GROUP BY run_date HAVING MAX(success) = 0""",
             (train.train_no,),
         )
@@ -153,7 +153,7 @@ def coverage(conn: sqlite3.Connection, train: Train, obs_by_day: dict[date, list
     }
 
 
-def train_stats(conn: sqlite3.Connection, config: Config, train: Train, today: date) -> dict:
+def train_stats(conn: db.Connection, config: Config, train: Train, today: date) -> dict:
     obs = load_obs(conn, train.train_no)
     by_station: dict[str, list[Obs]] = defaultdict(list)
     by_day: dict[date, list[Obs]] = defaultdict(list)
@@ -206,7 +206,7 @@ def train_stats(conn: sqlite3.Connection, config: Config, train: Train, today: d
             headline = f"9 out of 10 days this train reaches {dest.name} on time or early."
 
     sources = sorted({r[0] for r in conn.execute(
-        "SELECT DISTINCT source FROM observations WHERE train_no = ?", (train.train_no,))})
+        "SELECT DISTINCT source FROM observations WHERE train_no = %s", (train.train_no,))})
 
     return {
         "train_no": train.train_no,
@@ -226,7 +226,7 @@ def train_stats(conn: sqlite3.Connection, config: Config, train: Train, today: d
     }
 
 
-def compute_all(conn: sqlite3.Connection, config: Config, today: date | None = None) -> dict:
+def compute_all(conn: db.Connection, config: Config, today: date | None = None) -> dict:
     today = today or now_ist().date()
     trains = [train_stats(conn, config, t, today) for t in config.trains]
     # Rank by on-time % at destination; trains without data go last.

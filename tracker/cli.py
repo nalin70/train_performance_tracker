@@ -23,7 +23,7 @@ def _open(args):
 
 def cmd_init(args):
     config, _ = _open(args)
-    print(f"Database ready at {args.db} with {len(config.trains)} train(s).")
+    print(f"Database ready ({args.db or 'MYSQL_DATABASE'}) with {len(config.trains)} train(s).")
 
 
 def cmd_collect(args):
@@ -72,7 +72,7 @@ def cmd_demo(args):
         for t in config.trains:
             if t.runs_on_date(d):
                 collector.collect(conn, config, source, run_dates=dates, train_nos=[t.train_no], now=now)
-    print(f"Generated {args.days} days of DEMO data in {args.db}. Do not publish it as real.")
+    print(f"Generated {args.days} days of DEMO data in {args.db or 'MYSQL_DATABASE'}. Do not publish it as real.")
 
 
 def cmd_check(args):
@@ -126,7 +126,7 @@ def cmd_serve(args):
             conn.close()
 
     rebuild()
-    serve(args.out, args.host, args.port, config_path=args.config, db_path=args.db,
+    serve(args.out, args.host, args.port, config_path=args.config, database=args.db,
           on_tracked=rebuild, profile_data=profile_data, home_data=home_data)
 
 
@@ -140,7 +140,7 @@ def cmd_build(args):
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="tracker", description="Train punctuality tracker")
     p.add_argument("--config", default="trains.json")
-    p.add_argument("--db", default="data/tracker.db")
+    p.add_argument("--db", default=None, help="MySQL database name (default: MYSQL_DATABASE from .env)")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -175,8 +175,9 @@ def main(argv=None) -> int:
     pr.add_argument("--out", default="data/probe")
     pr.set_defaults(func=cmd_probe)
 
-    sv = sub.add_parser("serve", help="build the site and serve it locally, with live train search")
-    sv.add_argument("--host", default="127.0.0.1", help="keep 127.0.0.1 so only this machine can use your API key")
+    sv = sub.add_parser("serve", help="build the site and serve it, with live train search")
+    sv.add_argument("--host", default="127.0.0.1",
+                    help="127.0.0.1 = this machine only; 0.0.0.0 to host it (needs TRACKER_ADMIN_TOKEN)")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--out", default="site")
     sv.set_defaults(func=cmd_serve)
